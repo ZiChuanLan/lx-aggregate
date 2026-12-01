@@ -1,0 +1,53 @@
+name: build
+
+on:
+  schedule:
+    # 每天 18:30 UTC = 北京时间 02:30，赶在上游每日健康探测（01:00）之后
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'engine.js'
+      - 'build.js'
+      - 'test/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 拉取上游音源并按健康状态打包
+        run: node build.js --update
+
+      - name: 单元测试
+        run: node test/units.js
+
+      # 产物只发到 build 分支，而且每次都是全新的一条提交：
+      # 历史不会随着每日构建线性膨胀，main 也始终保持只有源码。
+      - name: 发布到 build 分支
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          out="$RUNNER_TEMP/publish"
+          mkdir -p "$out" && cd "$out"
+          git init -q -b build
+          cp "$GITHUB_WORKSPACE/dist/lx-aggregate.js" .
+          git add lx-aggregate.js
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "build: $(date -u +%F)"
+          git push -q -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build
+          echo "已发布: https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/build/lx-aggregate.js"

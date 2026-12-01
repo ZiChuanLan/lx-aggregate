@@ -1,0 +1,9 @@
+# 上游音源仓库，由 build.js 自动 clone
+sources/
+
+# 产物只发到 build 分支，main 里不留
+dist/
+
+node_modules/
+.DS_Store
+*.log

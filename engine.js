@@ -1,0 +1,302 @@
+/*
+ * 聚合引擎。构建时由 build.js 注入子源清单与平台表，拼进 dist。
+ *   0. 连失败两次的源进 5 分钟冷却，排到队尾 —— 上游死掉时不必每次都等满超时。
+ *   1. 每个子源在「假 globalThis」里独立执行，互不污染，也绕开 contextBridge 只读的 window.lx。
+ *   2. sources 声明用静态并集（不依赖线上 init 结果），handler 池动态填充（谁活下来用谁）。
+ *   3. 请求按「声明音质匹配」排前面，队列 + 并发窗口竞速，首个成功即返回。
+ */
+;(function () {
+  'use strict'
+
+  var LX = globalThis.lx
+  var EVENT_NAMES = LX.EVENT_NAMES
+  var lxRequest = LX.request
+
+  var CONFIG = {
+    // 同一平台同时试几个源
+    concurrency: 8,
+    // 单个子源超时（ms）
+    timeout: 6000,
+    // 拿到地址后先探一次活。关掉能省 0.2~1s，但可能拿到已失效的直链
+    verify: true,
+    // 探活超时（ms）
+    verifyTimeout: 2500,
+    // 同一源在同一平台连续失败 2 次后的冷却时长（ms）
+    failCooldown: 5 * 60 * 1000,
+    // 等待子源 init 的上限（ms），到点就带着已就绪的源上报
+    initWait: 3000,
+    // 打开后子源的 console 输出会打印出来，便于排查
+    verbose: false,
+    // 强制禁用的源名，如 ['fish', 'sixyin']
+    disable: [],
+    // 优先级，靠前的先试；未列出的按字母序排在后面
+    order: []
+  }
+
+  var CHILDREN = __CHILDREN__
+  var PLATFORMS = __PLATFORMS__
+  var QUALITYS = ['128k', '320k', 'flac', 'flac24bit']
+
+  var silent = {}
+  ;['log', 'info', 'warn', 'error', 'debug', 'group', 'groupEnd', 'table'].forEach(function (k) {
+    silent[k] = function () {}
+  })
+
+  var pool = {}
+  PLATFORMS.forEach(function (p) { pool[p] = [] })
+
+  var isDisabled = function (name) { return CONFIG.disable.indexOf(name) > -1 }
+
+  var rank = function (name) {
+    var i = CONFIG.order.indexOf(name)
+    return i < 0 ? CONFIG.order.length + name.charCodeAt(0) : i
+  }
+
+  // 子源初始化：伪造一份 lx 注入假作用域，收集它的 request handler 与 sources 声明
+  var boot = function (child) {
+    return new Promise(function (resolve) {
+      var handlers = { request: null, inited: null }
+      var childLx = {
+        EVENT_NAMES: EVENT_NAMES,
+        version: LX.version,
+        env: LX.env,
+        currentScriptInfo: LX.currentScriptInfo,
+        utils: LX.utils,
+        request: lxRequest,
+        on: function (name, handler) {
+          if (name === EVENT_NAMES.request && typeof handler === 'function') {
+            handlers.request = handler
+            register(child, handlers)
+          }
+          return Promise.resolve()
+        },
+        send: function (name, data) {
+          if (name === EVENT_NAMES.inited) {
+            handlers.inited = data && typeof data === 'object' ? data : {}
+            register(child, handlers)
+            resolve()
+          }
+          return Promise.resolve()
+        }
+      }
+
+      var scope = Object.create(globalThis)
+      var define = function (key, value) {
+        Object.defineProperty(scope, key, { value: value, writable: true, configurable: true })
+      }
+      define('lx', childLx)
+      define('window', scope)
+      define('self', scope)
+      if (!CONFIG.verbose) define('console', silent)
+
+      try {
+        // eslint-disable-next-line no-new-func
+        // 用 call 绑定 this，免得子源里的 this.lx 摸到真正的 window.lx
+        new Function('globalThis', 'window', 'self', child.c).call(scope, scope, scope, scope)
+      } catch (e) {
+        if (CONFIG.verbose) console.error('[aggregate] ' + child.n + ' boot failed: ' + (e && e.message))
+      }
+    })
+  }
+
+  var register = function (child, handlers) {
+    if (isDisabled(child.n)) return
+    if (!handlers.request) return
+    var sources = (handlers.inited && handlers.inited.sources) || {}
+    PLATFORMS.forEach(function (p) {
+      var decl = sources[p]
+      if (!decl || decl.type !== 'music') return
+      var list = pool[p]
+      if (list.some(function (x) { return x.name === child.n })) return
+      list.push({
+        name: child.n,
+        handler: handlers.request,
+        qualitys: Array.isArray(decl.qualitys) ? decl.qualitys : QUALITYS
+      })
+      list.sort(function (a, b) { return rank(a.name) - rank(b.name) })
+    })
+  }
+
+  // 熔断：记「平台|源名」的连续失败次数，够 2 次就冷却一段时间
+  var failing = {}
+  var markFail = function (platform, name) {
+    var k = platform + '|' + name
+    var rec = failing[k] || { n: 0, until: 0 }
+    rec.n++
+    if (rec.n >= 2) rec.until = Date.now() + CONFIG.failCooldown
+    failing[k] = rec
+  }
+  var markOk = function (platform, name) { delete failing[platform + '|' + name] }
+
+  // 排队：音质匹配且健康 → 健康 → 冷却中
+  var candidates = function (platform, quality) {
+    var list = pool[platform] || []
+    var now = Date.now()
+    var buckets = [[], [], []]
+    list.forEach(function (x) {
+      var rec = failing[platform + '|' + x.name]
+      var cold = !!(rec && rec.until > now)
+      buckets[cold ? 2 : (x.qualitys.indexOf(quality) > -1 ? 0 : 1)].push(x)
+    })
+    return buckets[0].concat(buckets[1], buckets[2])
+  }
+
+  // 子源常把没解析出来的 id 直接拼进地址（id=undefined），这类「假成功」不能当结果采纳
+  var SUSPECT = /undefined|null|NaN|\[object/i
+
+  var callChild = function (entry, ctx) {
+    return new Promise(function (resolve, reject) {
+      var settled = false
+      var timer = setTimeout(function () {
+        if (settled) return
+        settled = true
+        reject(new Error('timeout'))
+      }, CONFIG.timeout)
+
+      var finish = function (fn, value) {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        fn(value)
+      }
+
+      var result
+      try {
+        result = entry.handler.call(null, ctx)
+      } catch (e) {
+        finish(reject, e)
+        return
+      }
+      Promise.resolve(result).then(function (url) {
+        if (typeof url !== 'string' || url.length > 2048 || !/^https?:\/\//.test(url)) {
+          finish(reject, new Error('invalid url'))
+          return
+        }
+        finish(resolve, { url: url, ok: !SUSPECT.test(url) })
+      }, function (e) {
+        finish(reject, e instanceof Error ? e : new Error(String(e)))
+      })
+    })
+  }
+
+  // 队列 + 并发窗口：始终最多 concurrency 个在飞，任一成功立刻结束
+  // 探活：只发 HEAD，避免把整首曲子下载下来。宁放过不误杀 —— 403/405 这类
+  // （防盗链、不支持 HEAD）当作可用，只有明确的 4xx/5xx/超时才算死链。
+  var verifyUrl = function (url) {
+    return new Promise(function (resolve) {
+      var settled = false
+      var timer = setTimeout(function () { if (!settled) { settled = true; resolve(false) } }, CONFIG.verifyTimeout)
+      try {
+        lxRequest(url, { method: 'head', timeout: CONFIG.verifyTimeout }, function (err, resp) {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (err || !resp || !resp.statusCode) return resolve(false)
+          var code = resp.statusCode
+          resolve((code >= 200 && code < 400) || code === 403 || code === 405 || code === 501)
+        })
+      } catch (e) {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(false)
+      }
+    })
+  }
+  var race = function (list, ctx) {
+    return new Promise(function (resolve, reject) {
+      if (!list.length) {
+        reject(new Error('no available source'))
+        return
+      }
+      var i = 0
+      var inflight = 0
+      var done = false
+      var errors = []
+      // 可疑地址留作兜底：真地址全试不出来时，交回一个总比直接失败强
+      var fallback = null
+
+      var settle = function () {
+        if (done) return false
+        done = true
+        if (fallback) resolve(fallback)
+        else reject(new Error(errors.length ? errors.join(' | ') : 'no available source'))
+        return true
+      }
+
+      var pump = function () {
+        while (!done && inflight < CONFIG.concurrency && i < list.length) launch(list[i++])
+        if (!done && i >= list.length && inflight === 0) settle()
+      }
+
+      var launch = function (entry) {
+        inflight++
+        callChild(entry, ctx).then(function (r) {
+          inflight--
+          if (done) return
+          if (!r.ok) {
+            if (!fallback) fallback = r.url
+            pump()
+            return
+          }
+          if (!CONFIG.verify) {
+            markOk(ctx.source, entry.name)
+            done = true
+            resolve(r.url)
+            return
+          }
+          // 探活也算「在飞」，否则 pump 会把「窗口空但还没验证完」误判成队列耗尽
+          inflight++
+          pump()
+          verifyUrl(r.url).then(function (good) {
+            inflight--
+            if (done) return
+            if (good) {
+              markOk(ctx.source, entry.name)
+              done = true
+              resolve(r.url)
+              return
+            }
+            markFail(ctx.source, entry.name)
+            errors.push(entry.name + ': unreachable')
+            if (!fallback) fallback = r.url
+            pump()
+          })
+        }, function (e) {
+          inflight--
+          if (done) return
+          markFail(ctx.source, entry.name)
+          errors.push(entry.name + ': ' + ((e && e.message) || e))
+          pump()
+        })
+      }
+
+      pump()
+    })
+  }
+
+  var ready = Promise.race([
+    Promise.all(CHILDREN.map(boot)),
+    new Promise(function (resolve) { setTimeout(resolve, CONFIG.initWait) })
+  ])
+
+  var sourceInfo = {}
+  PLATFORMS.forEach(function (p) {
+    sourceInfo[p] = { type: 'music', actions: ['musicUrl'], qualitys: QUALITYS.slice() }
+  })
+
+  ready.then(function () {
+    LX.send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources: sourceInfo })
+  })
+
+  LX.on(EVENT_NAMES.request, function (ctx) {
+    var action = ctx && ctx.action
+    var source = ctx && ctx.source
+    var info = (ctx && ctx.info) || {}
+    if (action !== 'musicUrl') return Promise.reject(new Error('unsupported action: ' + action))
+    if (PLATFORMS.indexOf(source) < 0) return Promise.reject(new Error('unsupported source: ' + source))
+    var list = candidates(source, info.type)
+    if (!list.length) return Promise.reject(new Error('no available source for ' + source))
+    return race(list, { action: action, source: source, info: info })
+  })
+})()
