@@ -98,7 +98,8 @@ const collect = (health) => {
     }
     const file = path.join(SRC, name, 'latest.js')
     if (!fs.existsSync(file)) continue
-    children.push({ n: name, c: fs.readFileSync(file, 'utf8') })
+    // 统一行尾，否则 Windows 本地打包和 Linux CI 打包出来的字节不一致
+    children.push({ n: name, c: fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') })
   }
   return { children, skipped, untested }
 }
