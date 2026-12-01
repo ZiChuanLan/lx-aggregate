@@ -72,19 +72,22 @@ const makeLx = () => {
 // 装载引擎：把 __CHILDREN__ / __PLATFORMS__ 换成实测数据后执行
 const loadEngine = (children, platforms) => {
   const { lx, state } = makeLx()
+  globalThis.__children__ = children
   const body = fs.readFileSync(path.join(ROOT, 'engine.js'), 'utf8')
-    .replaceAll('__CHILDREN__', () => JSON.stringify(children))
+    .replaceAll('__CHILDREN__', () => 'globalThis.__children__')
     .replaceAll('__PLATFORMS__', () => JSON.stringify(platforms))
   globalThis.lx = lx
   ;(0, eval)(body)
   return state
 }
 
-// 桩子源：init 声明 sources，请求转给 globalThis.__behavior[名字]
+// 桩子源：signature 与构建产物一致 —— 源码被内联成 function (lx) { ... }
 const stub = (name, sources) => ({
   n: name,
-  c: 'globalThis.lx.on(globalThis.lx.EVENT_NAMES.request, function (ctx) { return globalThis.__behavior.' + name + '(ctx) })\n' +
-    'globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, { status: true, sources: ' + JSON.stringify(sources) + ' })',
+  c: function (lx) {
+    lx.on(lx.EVENT_NAMES.request, function (ctx) { return globalThis.__behavior[name](ctx) })
+    lx.send(lx.EVENT_NAMES.inited, { status: true, sources: sources })
+  },
 })
 
 const music = (qualitys, quality) => ({ kw: { type: 'music', actions: ['musicUrl'], qualitys: qualitys || [quality || '320k'] } })

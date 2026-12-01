@@ -14,9 +14,9 @@
 
   var CONFIG = {
     // 同一平台同时试几个源
-    concurrency: 8,
+    concurrency: 12,
     // 单个子源超时（ms）
-    timeout: 6000,
+    timeout: 5000,
     // 拿到地址后先探一次活。关掉能省 0.2~1s，但可能拿到已失效的直链
     verify: true,
     // 探活超时（ms）
@@ -25,8 +25,6 @@
     failCooldown: 5 * 60 * 1000,
     // 等待子源 init 的上限（ms），到点就带着已就绪的源上报
     initWait: 3000,
-    // 打开后子源的 console 输出会打印出来，便于排查
-    verbose: false,
     // 强制禁用的源名，如 ['fish', 'sixyin']
     disable: [],
     // 优先级，靠前的先试；未列出的按字母序排在后面
@@ -37,11 +35,9 @@
   var PLATFORMS = __PLATFORMS__
   var QUALITYS = ['128k', '320k', 'flac', 'flac24bit']
 
-  var silent = {}
-  ;['log', 'info', 'warn', 'error', 'debug', 'group', 'groupEnd', 'table'].forEach(function (k) {
-    silent[k] = function () {}
-  })
-
+  var bootErrors = []
+  // 诊断出口：在洛雪的音源页面控制台里直接读 __lx_agg__
+  if (typeof globalThis === 'object' && globalThis) globalThis.__lx_agg__ = { boot: bootErrors, last: null }
   var pool = {}
   PLATFORMS.forEach(function (p) { pool[p] = [] })
 
@@ -52,7 +48,9 @@
     return i < 0 ? CONFIG.order.length + name.charCodeAt(0) : i
   }
 
-  // 子源初始化：伪造一份 lx 注入假作用域，收集它的 request handler 与 sources 声明
+  // 子源以静态函数形式内联，构建期已把源码里的 globalThis.lx 改写成形参。
+  // 这里不能用 eval / new Function：洛雪音源页面的 CSP 是 default-src 'none'，
+  // 动态求值会被直接拦掉，脚本静默失败，表现就是「换源一直失败」。
   var boot = function (child) {
     return new Promise(function (resolve) {
       var handlers = { request: null, inited: null }
@@ -80,21 +78,10 @@
         }
       }
 
-      var scope = Object.create(globalThis)
-      var define = function (key, value) {
-        Object.defineProperty(scope, key, { value: value, writable: true, configurable: true })
-      }
-      define('lx', childLx)
-      define('window', scope)
-      define('self', scope)
-      if (!CONFIG.verbose) define('console', silent)
-
       try {
-        // eslint-disable-next-line no-new-func
-        // 用 call 绑定 this，免得子源里的 this.lx 摸到真正的 window.lx
-        new Function('globalThis', 'window', 'self', child.c).call(scope, scope, scope, scope)
+        child.c(childLx)
       } catch (e) {
-        if (CONFIG.verbose) console.error('[aggregate] ' + child.n + ' boot failed: ' + (e && e.message))
+        bootErrors.push(child.n + ': ' + ((e && e.message) || e))
       }
     })
   }
@@ -193,7 +180,15 @@
           clearTimeout(timer)
           if (err || !resp || !resp.statusCode) return resolve(false)
           var code = resp.statusCode
-          resolve((code >= 200 && code < 400) || code === 403 || code === 405 || code === 501)
+          if (code >= 300 && code < 400) return resolve(true) // 重定向，通常是真音频
+          if (code >= 200 && code < 300) {
+            // 国内那批 *.php?type=mp3&id= 代理对 HEAD 常常回 200 + application/json，
+            // 那是接口在报错，不是音频；只认非文本型 content-type。
+            var ctype = String((resp.headers && resp.headers['content-type']) || '')
+            resolve(!ctype || !/json|html|text\/plain/i.test(ctype))
+            return
+          }
+          resolve(code === 403 || code === 405 || code === 501)
         })
       } catch (e) {
         if (settled) return
@@ -215,10 +210,13 @@
       var errors = []
       // 可疑地址留作兜底：真地址全试不出来时，交回一个总比直接失败强
       var fallback = null
+      var diag = { candidates: list.map(function (x) { return x.name }), errors: [] }
 
       var settle = function () {
         if (done) return false
         done = true
+        diag.errors = errors
+        if (globalThis.__lx_agg__) globalThis.__lx_agg__.last = diag
         if (fallback) resolve(fallback)
         else reject(new Error(errors.length ? errors.join(' | ') : 'no available source'))
         return true
@@ -286,6 +284,15 @@
   })
 
   ready.then(function () {
+    // 子源全军覆没时把原因抛到控制台，不然只有「换源一直失败」这种没有下文的提示
+    var live = PLATFORMS.filter(function (p) { return pool[p].length }).length
+    if (!live) {
+      console.error('[lx-aggregate] 没有子源成功初始化，boot 错误:')
+      if (bootErrors.length) bootErrors.forEach(function (m) { console.error('  ' + m) })
+      else console.error('  全部子源都没有调用 send(inited)')
+    } else if (bootErrors.length) {
+      console.warn('[lx-aggregate] 部分子源初始化失败: ' + bootErrors.join(' | '))
+    }
     LX.send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources: sourceInfo })
   })
 

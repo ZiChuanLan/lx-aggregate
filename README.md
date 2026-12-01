@@ -43,8 +43,8 @@ https://gh-proxy.org/raw.githubusercontent.com/ZiChuanLan/lx-aggregate/build/lx-
 
 ```js
 var CONFIG = {
-  concurrency: 8,     // 同平台并发数；上游限流严重就调小
-  timeout: 6000,      // 单个子源超时 ms
+  concurrency: 12,    // 同平台并发数；上游限流严重就调小
+  timeout: 5000,      // 单个子源超时 ms（洛雪自身 20s 超时）
   verify: true,       // 直链探活；关掉能省 0.2~1s，但可能拿到死链
   verifyTimeout: 2500,
   initWait: 3000,     // 等子源初始化的上限

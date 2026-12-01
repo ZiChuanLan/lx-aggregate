@@ -38,7 +38,7 @@ const run = async () => {
     cases.push('ok  非 http 地址被拒')
   }
 
-  // 3. 单源超时（CONFIG.timeout = 6000）
+  // 3. 单源超时（CONFIG.timeout = 5000）
   {
     const state = loadEngine([stub('dd', music())], P)
     globalThis.__behavior = { dd: () => new Promise(() => {}) }
@@ -49,7 +49,7 @@ const run = async () => {
       /dd: timeout/,
     )
     const ms = Date.now() - t0
-    assert.ok(ms > 5500 && ms < 7500, '超时应在 6s 附近，实际 ' + ms + 'ms')
+    assert.ok(ms > 4500 && ms < 6500, '超时应在 5s 附近，实际 ' + ms + 'ms')
     cases.push('ok  子源超时（' + ms + 'ms）')
   }
 

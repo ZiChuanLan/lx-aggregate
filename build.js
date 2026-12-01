@@ -112,6 +112,18 @@ const header = (children) => `/*!
  * @homepage https://github.com/YOUR_NAME/lx-aggregate
  */
 `
+// 洛雪音源页面的 CSP 是 default-src 'none'，脚本里跑 eval / new Function 会被拦掉，
+// 聚合脚本本身就会静默失效。所以子源一律以「静态函数 + 形参注入 lx」内联，
+// 构建期把源码里的 globalThis.lx / globalThis['lx'] / globalThis['\x6c\x78'] 改写成形参。
+const LX_PARAM = '__lx_agg'
+const LX_REF = /globalThis\s*\.\s*lx(?![\w$])|globalThis\s*\[\s*(['"])(?:lx|\\x6[cC]\\x78|\\u006[cC]\\u007[8])\1\s*\]/g
+
+const inlineChild = (child) => {
+  const code = child.c.replace(LX_REF, LX_PARAM)
+  // 漏网就意味着这个源会去摸真正的 window.lx，把洛雪的 request handler 覆盖掉
+  if (code.match(LX_REF)) throw new Error(child.n + ' 里还有没改写掉的 lx 引用')
+  return `  {\n    n: ${JSON.stringify(child.n)},\n    c: function (${LX_PARAM}) {\n${code}\n    }\n  }`
+}
 
 const main = async () => {
   ensureSource()
@@ -121,7 +133,7 @@ const main = async () => {
   if (!children.length) throw new Error('没有找到任何音源，检查 sources/lx-music-source')
 
   const body = fs.readFileSync(path.join(ROOT, 'engine.js'), 'utf8')
-    .replaceAll('__CHILDREN__', () => JSON.stringify(children))
+    .replaceAll('__CHILDREN__', () => '[\n' + children.map(inlineChild).join(',\n') + '\n]')
     .replaceAll('__PLATFORMS__', () => JSON.stringify(PLATFORMS))
 
   fs.mkdirSync(path.dirname(DIST), { recursive: true })
