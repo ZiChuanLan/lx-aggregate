@@ -28,7 +28,13 @@
     // 强制禁用的源名，如 ['fish', 'sixyin']
     disable: [],
     // 优先级，靠前的先试；未列出的按字母序排在后面
-    order: []
+    order: [],
+    // 远端配置地址，自建配置服务构建产物时注入；留空表示只用脚本内置配置
+    remoteConfig: '',
+    // 拉远端配置的上限（ms）；拉不到就沿用内置值，配置服务挂了不能把音源一起拖死
+    configTimeout: 1200,
+    // 直链小于这个字节数就当「提示音 / 试听片段」丢弃；0 表示不检查
+    minBytes: 0
   }
 
   var CHILDREN = __CHILDREN__
@@ -46,6 +52,38 @@
   var rank = function (name) {
     var i = CONFIG.order.indexOf(name)
     return i < 0 ? CONFIG.order.length + name.charCodeAt(0) : i
+  }
+
+  // 远端配置只调整顺序与过滤，不改变调度逻辑。自建服务下发，改排序不必重新导入脚本。
+  var loadRemoteConfig = function () {
+    if (!CONFIG.remoteConfig) return Promise.resolve()
+    return new Promise(function (resolve) {
+      var done = false
+      var finish = function () { if (!done) { done = true; resolve() } }
+      var timer = setTimeout(finish, CONFIG.configTimeout)
+      try {
+        lxRequest(CONFIG.remoteConfig, { method: 'get', timeout: CONFIG.configTimeout }, function (err, resp) {
+          clearTimeout(timer)
+          if (!err && resp && resp.statusCode === 200) {
+            var cfg = resp.body
+            if (typeof cfg === 'string') { try { cfg = JSON.parse(cfg) } catch (e) { cfg = null } }
+            if (cfg && typeof cfg === 'object') {
+              ;['order', 'disable'].forEach(function (k) {
+                if (Array.isArray(cfg[k])) CONFIG[k] = cfg[k].filter(function (x) { return typeof x === 'string' })
+              })
+              ;['minBytes', 'concurrency', 'timeout'].forEach(function (k) {
+                if (typeof cfg[k] === 'number' && cfg[k] > 0) CONFIG[k] = cfg[k]
+              })
+              if (typeof cfg.verify === 'boolean') CONFIG.verify = cfg.verify
+            }
+          }
+          finish()
+        })
+      } catch (e) {
+        clearTimeout(timer)
+        finish()
+      }
+    })
   }
 
   // 子源以静态函数形式内联，构建期已把源码里的 globalThis.lx 改写成形参。
@@ -184,6 +222,9 @@
           if (code >= 200 && code < 300) {
             // 国内那批 *.php?type=mp3&id= 代理对 HEAD 常常回 200 + application/json，
             // 那是接口在报错，不是音频；只认非文本型 content-type。
+            // 有些源不返回歌，而是返回一段「请支持正版」的提示音，靠长度就能认出来。
+            var len = parseInt((resp.headers && resp.headers['content-length']) || '0', 10)
+            if (CONFIG.minBytes > 0 && len > 0 && len < CONFIG.minBytes) return resolve(false)
             var ctype = String((resp.headers && resp.headers['content-type']) || '')
             resolve(!ctype || !/json|html|text\/plain/i.test(ctype))
             return
@@ -273,10 +314,13 @@
     })
   }
 
-  var ready = Promise.race([
-    Promise.all(CHILDREN.map(boot)),
-    new Promise(function (resolve) { setTimeout(resolve, CONFIG.initWait) })
-  ])
+  // 先取远端配置再启动子源：建池时就能按最终顺序排好，省掉启动后重排
+  var ready = loadRemoteConfig().then(function () {
+    return Promise.race([
+      Promise.all(CHILDREN.map(boot)),
+      new Promise(function (resolve) { setTimeout(resolve, CONFIG.initWait) })
+    ])
+  })
 
   var sourceInfo = {}
   PLATFORMS.forEach(function (p) {

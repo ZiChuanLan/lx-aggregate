@@ -1,0 +1,19 @@
+[Unit]
+Description=lx-aggregate 音源配置服务
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/lx-aggregate-config
+Environment=PORT=8790
+Environment=HOST=0.0.0.0
+Environment=PUBLIC_URL=https://lxf.zichuanlan.top
+# 令牌放在 /etc/lx-aggregate-config.env（"ADMIN_TOKEN=xxx"，chmod 600），不要写进仓库
+EnvironmentFile=-/etc/lx-aggregate-config.env
+ExecStart=/usr/local/bin/node /opt/lx-aggregate-config/server.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

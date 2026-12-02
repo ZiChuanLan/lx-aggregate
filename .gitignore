@@ -4,6 +4,10 @@ sources/
 # 产物只发到 build 分支，main 里不留
 dist/
 
+# 配置服务的运行时数据：用户配置与上游产物缓存
+web/config.json
+web/cache/
+
 node_modules/
 .DS_Store
 *.log

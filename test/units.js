@@ -133,6 +133,47 @@ const run = async () => {
     cases.push('ok  熔断后仍可用')
   }
 
+  // 10. 远端配置生效：禁用的源不再注册，排序按远端给的顺序
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    const calls = []
+    globalThis.__behavior = {
+      aa: () => { calls.push('aa'); return Promise.resolve(OK + '/aa.mp3') },
+      bb: () => { calls.push('bb'); return Promise.resolve(OK + '/bb.mp3') },
+    }
+    const state = loadEngine(children, P, { "remoteConfig: ''": 'remoteConfig: ' + JSON.stringify(OK + '/cfg-order') })
+    await sleep(200)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/bb.mp3')
+    assert.deepStrictEqual(calls, ['bb'], '远端 disable 的源不该被调用')
+    cases.push('ok  远端配置生效（禁用 + 排序）')
+  }
+
+  // 11. 远端配置挂了就沿用内置配置，不能把音源一起拖死
+  {
+    const children = [stub('aa', music())]
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/aa.mp3') }
+    const state = loadEngine(children, P, { "remoteConfig: ''": 'remoteConfig: ' + JSON.stringify(OK + '/dead') })
+    await sleep(200)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/aa.mp3')
+    cases.push('ok  远端配置失败时回退')
+  }
+
+  // 12. 长度过滤：几百字节的「请支持正版」提示音被跳过，换下一个源
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/short.mp3'),
+      bb: () => Promise.resolve(OK + '/long.mp3'),
+    }
+    const state = loadEngine(children, P, { "remoteConfig: ''": 'remoteConfig: ' + JSON.stringify(OK + '/cfg-min') })
+    await sleep(200)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/long.mp3')
+    cases.push('ok  短音频（提示音）被长度过滤')
+  }
+
   await srv.close()
   console.log(cases.join('\n'))
   console.log('\n单元测试全部通过')

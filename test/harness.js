@@ -70,12 +70,14 @@ const makeLx = () => {
 }
 
 // 装载引擎：把 __CHILDREN__ / __PLATFORMS__ 换成实测数据后执行
-const loadEngine = (children, platforms) => {
+const loadEngine = (children, platforms, patch) => {
   const { lx, state } = makeLx()
   globalThis.__children__ = children
-  const body = fs.readFileSync(path.join(ROOT, 'engine.js'), 'utf8')
+  let body = fs.readFileSync(path.join(ROOT, 'engine.js'), 'utf8')
     .replaceAll('__CHILDREN__', () => 'globalThis.__children__')
     .replaceAll('__PLATFORMS__', () => JSON.stringify(platforms))
+  // patch: 往引擎源码里做定点替换，用来把 CONFIG.remoteConfig 指到本地桩服务
+  if (patch) for (const from of Object.keys(patch)) body = body.replace(from, () => patch[from])
   globalThis.lx = lx
   ;(0, eval)(body)
   return state
@@ -92,11 +94,26 @@ const stub = (name, sources) => ({
 
 const music = (qualitys, quality) => ({ kw: { type: 'music', actions: ['musicUrl'], qualitys: qualitys || [quality || '320k'] } })
 
-// 本地探活端点：/ok 200，/dead 500
+// 本地探活端点：/dead 500，/short 100 字节，/long 5000 字节，/cfg* 返回 JSON 配置
 const startServer = async () => {
   const server = http.createServer((req, res) => {
-    const dead = req.url.indexOf('/dead') === 0
-    res.writeHead(dead ? 500 : 200, { 'Content-Length': '0' })
+    const url = req.url
+    const json = (obj) => {
+      const s = JSON.stringify(obj)
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(s)) })
+      res.end(req.method === 'HEAD' ? undefined : s)
+    }
+    // /cfg-none 给一个不含任何字段的配置，/cfg-order 用于验证排序 + 禁用 + 长度过滤
+    if (url.indexOf('/cfg-order') === 0) return json({ order: ['bb'], disable: ['aa'], minBytes: 1000 })
+    if (url.indexOf('/cfg-min') === 0) return json({ minBytes: 1000 })
+    if (url.indexOf('/cfg-') === 0) return json({})
+    if (url.indexOf('/dead') === 0) {
+      res.writeHead(500, { 'Content-Length': '0' })
+      res.end()
+      return
+    }
+    const len = url.indexOf('/short') === 0 ? 100 : url.indexOf('/long') === 0 ? 5000 : 0
+    res.writeHead(200, { 'Content-Length': String(len) })
     res.end()
   })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
