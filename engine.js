@@ -34,7 +34,12 @@
     // 拉远端配置的上限（ms）；拉不到就沿用内置值，配置服务挂了不能把音源一起拖死
     configTimeout: 1200,
     // 直链小于这个字节数就当「提示音 / 试听片段」丢弃；0 表示不检查
-    minBytes: 0
+    minBytes: 0,
+    // 直链估算时长小于这个秒数就当「试听片段」丢弃并换下一个源；0 表示不检查
+    // 1.5 分钟 = 90 秒，试听片段通常 30~60 秒，正片基本 ≥120 秒
+    minSeconds: 90,
+    // 估算时长用的平均码率（bit/s），按请求音质取；只影响阈值宽松度
+    bitrateByQuality: { '128k': 128000, '320k': 320000, flac: 900000, flac24bit: 1200000 }
   }
 
   var CHILDREN = __CHILDREN__
@@ -207,7 +212,14 @@
   // 队列 + 并发窗口：始终最多 concurrency 个在飞，任一成功立刻结束
   // 探活：只发 HEAD，避免把整首曲子下载下来。宁放过不误杀 —— 403/405 这类
   // （防盗链、不支持 HEAD）当作可用，只有明确的 4xx/5xx/超时才算死链。
-  var verifyUrl = function (url) {
+  // 由 minSeconds 换算出的最小字节数；估不准只影响阈值宽松度，宁可放过不误杀
+  var minBytesForQuality = function (quality) {
+    if (!CONFIG.minSeconds || CONFIG.minSeconds <= 0) return 0
+    var br = (CONFIG.bitrateByQuality && CONFIG.bitrateByQuality[quality]) || 320000
+    return Math.floor(CONFIG.minSeconds * br / 8)
+  }
+
+  var verifyUrl = function (url, quality) {
     return new Promise(function (resolve) {
       var settled = false
       var timer = setTimeout(function () { if (!settled) { settled = true; resolve(false) } }, CONFIG.verifyTimeout)
@@ -225,6 +237,14 @@
             // 有些源不返回歌，而是返回一段「请支持正版」的提示音，靠长度就能认出来。
             var len = parseInt((resp.headers && resp.headers['content-length']) || '0', 10)
             if (CONFIG.minBytes > 0 && len > 0 && len < CONFIG.minBytes) return resolve(false)
+            // 按时长拦试听片段：content-length 除以该音质的平均码率得到估算秒数
+            var needBytes = minBytesForQuality(quality)
+            if (needBytes > 0 && len > 0 && len < needBytes) {
+              if (globalThis.__lx_agg__) {
+                globalThis.__lx_agg__.short = { url: url, quality: quality, bytes: len, need: needBytes }
+              }
+              return resolve('short')
+            }
             var ctype = String((resp.headers && resp.headers['content-type']) || '')
             resolve(!ctype || !/json|html|text\/plain/i.test(ctype))
             return
@@ -287,18 +307,19 @@
           // 探活也算「在飞」，否则 pump 会把「窗口空但还没验证完」误判成队列耗尽
           inflight++
           pump()
-          verifyUrl(r.url).then(function (good) {
+          verifyUrl(r.url, (ctx.info && ctx.info.type)).then(function (good) {
             inflight--
             if (done) return
-            if (good) {
+            if (good === true) {
               markOk(ctx.source, entry.name)
               done = true
               resolve(r.url)
               return
             }
             markFail(ctx.source, entry.name)
-            errors.push(entry.name + ': unreachable')
-            if (!fallback) fallback = r.url
+            errors.push(entry.name + ': ' + (good === 'short' ? 'too short (trial clip)' : 'unreachable'))
+            // 试听片段不做兜底：拿它兜底等于把 30 秒版本当正片播
+            if (good !== 'short' && !fallback) fallback = r.url
             pump()
           })
         }, function (e) {

@@ -6,7 +6,7 @@
  *   GET  /api/state          音源清单 + 当前配置
  *   POST /api/config         保存配置（带 x-token 时校验）
  *   GET  /config.json        下发配置，脚本启动时自己拉
- *   GET  /lx-aggregate.js    定制后的脚本；可用 ?order=&disable=&minBytes= 临时覆盖
+ *   GET  /lx-aggregate.js    定制后的脚本；可用 ?order=&disable=&minBytes=&minSeconds= 临时覆盖
  *
  * 零依赖，只读写本目录下的 config.json 与 cache/。
  * 环境变量：PORT / HOST / PUBLIC_URL / ADMIN_TOKEN / UPSTREAM（逗号分隔的多个地址）
@@ -36,7 +36,7 @@ const HEALTH_FILE = path.join(CACHE_DIR, 'health.json')
 const TTL = 10 * 60 * 1000
 
 // 配置就是脚本里那几个可调项的镜像；order 存完整顺序，rank() 才能完全确定
-const DEFAULT_CONFIG = { order: [], disable: [], minBytes: 0 }
+const DEFAULT_CONFIG = { order: [], disable: [], minBytes: 0, minSeconds: 90 }
 const store = { script: null, scriptAt: 0, sources: [], health: {}, healthAt: 0, updatedAt: 0, missing: {}, features: {} }
 
 const readJson = (file, fallback) => {
@@ -49,6 +49,7 @@ const currentConfig = () => {
     order: Array.isArray(cfg.order) ? cfg.order.filter((x) => typeof x === 'string') : [],
     disable: Array.isArray(cfg.disable) ? cfg.disable.filter((x) => typeof x === 'string') : [],
     minBytes: Number(cfg.minBytes) > 0 ? Number(cfg.minBytes) : 0,
+    minSeconds: Number(cfg.minSeconds) > 0 ? Number(cfg.minSeconds) : 0,
   }
 }
 
@@ -57,6 +58,7 @@ const saveConfig = (cfg) => {
     order: (Array.isArray(cfg.order) ? cfg.order : []).filter((x) => typeof x === 'string').slice(0, 200),
     disable: (Array.isArray(cfg.disable) ? cfg.disable : []).filter((x) => typeof x === 'string').slice(0, 200),
     minBytes: Math.max(0, Math.min(50 * 1024 * 1024, Number(cfg.minBytes) || 0)),
+    minSeconds: Math.max(0, Math.min(3600, Number(cfg.minSeconds) || 0)),
   }
   fs.writeFileSync(CONF_FILE, JSON.stringify(clean, null, 2))
   return clean
@@ -107,7 +109,8 @@ const parseSources = (text) => {
   // 产物版本能力探测：build 分支还没跑到新版时，这里会全是 false，UI 要据此提示
   store.features = {
     remoteConfig: /^    remoteConfig: '',$/m.test(text),
-    minBytes: /^    minBytes: 0$/m.test(text),
+    minBytes: /^    minBytes: \d+,?$/m.test(text),
+    minSeconds: /^    minSeconds: \d+,?$/m.test(text),
   }
   const names = []
   const re = /\n    n: "([^"]+)",\n    c: function/g
@@ -155,7 +158,8 @@ const buildScript = (script, cfg) => {
   // 新版把它们挪到中间才有。两种都接受，替换时统一补逗号（对象字面量允许尾逗号）。
   out = swap(out, /^    disable: \[[^\]]*\],$/m, '    disable: ' + JSON.stringify(cfg.disable) + ',', 'disable')
   out = swap(out, /^    order: \[[^\]]*\],?$/m, '    order: ' + JSON.stringify(cfg.order) + ',', 'order')
-  out = swap(out, /^    minBytes: 0$/m, '    minBytes: ' + cfg.minBytes, 'minBytes', true)
+  out = swap(out, /^    minBytes: \d+,?$/m, '    minBytes: ' + cfg.minBytes + ',', 'minBytes', true)
+  out = swap(out, /^    minSeconds: \d+,?$/m, '    minSeconds: ' + cfg.minSeconds + ',', 'minSeconds', true)
   return out
 }
 

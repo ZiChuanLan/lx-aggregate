@@ -165,13 +165,40 @@ const run = async () => {
     const children = [stub('aa', music()), stub('bb', music())]
     globalThis.__behavior = {
       aa: () => Promise.resolve(OK + '/short.mp3'),
-      bb: () => Promise.resolve(OK + '/long.mp3'),
+      bb: () => Promise.resolve(OK + '/big.mp3'),
     }
     const state = loadEngine(children, P, { "remoteConfig: ''": 'remoteConfig: ' + JSON.stringify(OK + '/cfg-min') })
     await sleep(200)
     const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
-    assert.strictEqual(url, OK + '/long.mp3')
+    assert.strictEqual(url, OK + '/big.mp3')
     cases.push('ok  短音频（提示音）被长度过滤')
+  }
+
+  // 13. 时长过滤：约 25 秒的试听片段（1MB@320k）被丢弃，换下一个源
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/trial.mp3'),
+      bb: () => Promise.resolve(OK + '/big.mp3'),
+    }
+    const state = loadEngine(children, P)
+    await sleep(200)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/big.mp3')
+    cases.push('ok  短于 1.5 分钟的试听片段被丢弃并换源')
+  }
+
+  // 14. 只有试听片段、没有可用长音频时应该报错（不能把试听当成功）
+  {
+    const children = [stub('aa', music())]
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/trial.mp3') }
+    const state = loadEngine(children, P)
+    await sleep(200)
+    await assert.rejects(
+      () => state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
+      /too short/,
+    )
+    cases.push('ok  只有试听片段时报错')
   }
 
   await srv.close()

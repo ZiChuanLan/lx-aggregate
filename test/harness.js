@@ -112,7 +112,10 @@ const startServer = async () => {
       res.end()
       return
     }
-    const len = url.indexOf('/short') === 0 ? 100 : url.indexOf('/long') === 0 ? 5000 : 0
+    const len = url.indexOf('/short') === 0 ? 100
+      : url.indexOf('/trial') === 0 ? 1000000   // ≈25s@320k，试听片段
+        : url.indexOf('/big') === 0 ? 4000000     // ≈100s@320k，正片
+          : url.indexOf('/long') === 0 ? 5000 : 0
     res.writeHead(200, { 'Content-Length': String(len) })
     res.end()
   })

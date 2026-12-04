@@ -61,6 +61,8 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
     <h2>进阶</h2>
     <p class="hint" style="margin-top:10px">有些源不给歌，返回一段「提示音」。小于这里填的字节数就当成提示音丢掉，重新试下一个源；填 0 关闭。</p>
     <p style="margin:10px 0 0"><input id="minBytes" type="number" min="0" step="100000" placeholder="0"> 字节</p>
+    <p class="hint" style="margin-top:10px">短于这个时长的直链当成「试听片段」丢掉，换下一个源；默认 90 秒（1.5 分钟），填 0 关闭。</p>
+    <p style="margin:10px 0 0"><input id="minSeconds" type="number" min="0" step="5" placeholder="90"> 秒</p>
   </section>
 
   <section class="card">
@@ -91,12 +93,13 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
   var listEl = document.getElementById("list")
   var metaEl = document.getElementById("meta")
   var minEl = document.getElementById("minBytes")
+  var secEl = document.getElementById("minSeconds")
   var stableEl = document.getElementById("linkStable")
   var inlineEl = document.getElementById("linkInline")
   var tokenCard = document.getElementById("tokenCard")
   var tokenEl = document.getElementById("token")
   var sources = []
-  var state = { order: [], disable: [], minBytes: 0, publicUrl: "" }
+  var state = { order: [], disable: [], minBytes: 0, minSeconds: 90, publicUrl: "" }
 
   // 令牌可以走 ?t=xxx 带进来，存一次就够，之后从地址栏抹掉
   var qs = new URLSearchParams(location.search)
@@ -152,10 +155,12 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
     if (enabled.length) q.push("order=" + encodeURIComponent(enabled.join(",")))
     if (state.disable.length) q.push("disable=" + encodeURIComponent(state.disable.join(",")))
     if (state.minBytes > 0) q.push("minBytes=" + state.minBytes)
+    if (state.minSeconds > 0) q.push("minSeconds=" + state.minSeconds)
     inlineEl.value = base() + "/lx-aggregate.js" + (q.length ? "?" + q.join("&") : "")
     if (state.features) {
       document.getElementById("stale").hidden = !!state.features.remoteConfig
       minEl.disabled = !state.features.minBytes
+      secEl.disabled = !state.features.minSeconds
     }
   }
 
@@ -224,6 +229,11 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
     renderLinks()
   })
 
+  secEl.addEventListener("input", function () {
+    state.minSeconds = Math.max(0, Number(secEl.value) || 0)
+    renderLinks()
+  })
+
   document.getElementById("save").addEventListener("click", function () {
     var payload = {
       order: sources.map(function (s) { return s.name }),
@@ -237,6 +247,7 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
     }).then(function (r) { return r.json() }).then(function (r) {
       if (r.error) throw new Error(r.error)
       state.minBytes = r.config.minBytes
+      state.minSeconds = r.config.minSeconds
       renderLinks()
       toast("已保存，重启洛雪或在音源管理里重新加载后生效")
     }).catch(function (e) { toast("保存失败: " + e.message) })
@@ -250,9 +261,11 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
     state.order = data.config.order
     state.disable = data.config.disable
     state.minBytes = data.config.minBytes
+    state.minSeconds = data.config.minSeconds
     state.publicUrl = data.publicUrl || ""
     state.features = data.features || null
     minEl.value = state.minBytes || ""
+    secEl.value = state.minSeconds || ""
     if (data.hasToken) {
       tokenCard.hidden = false
       tokenEl.value = localStorage.getItem("lx_token") || ""
