@@ -112,6 +112,22 @@ const startServer = async () => {
       res.end()
       return
     }
+    // 302 桩：真实代理报错时就是回一个指向错误页的 302，而不是音频
+    if (url.indexOf('/redirect-err') === 0) {
+      res.writeHead(302, { Location: '/errpage', 'Content-Type': 'application/json' })
+      res.end()
+      return
+    }
+    if (url.indexOf('/redirect-ok') === 0) {
+      res.writeHead(302, { Location: '/big' })
+      res.end()
+      return
+    }
+    if (url.indexOf('/errpage') === 0) {
+      res.writeHead(403, { 'Content-Length': '0' })
+      res.end()
+      return
+    }
     const len = url.indexOf('/short') === 0 ? 100
       : url.indexOf('/trial') === 0 ? 1000000   // ≈25s@320k，试听片段
         : url.indexOf('/big') === 0 ? 4000000     // ≈100s@320k，正片

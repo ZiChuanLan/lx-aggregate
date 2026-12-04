@@ -219,7 +219,11 @@
     return Math.floor(CONFIG.minSeconds * br / 8)
   }
 
-  var verifyUrl = function (url, quality) {
+  // depth 0 = 原始地址，1 = 跟过一次重定向。跳转目标拿不到就判死：
+  // 实测 175.27.166.236 这类 *.php 代理报错时会 302 到 /&redirect=1 这种空路径，
+  // 播放器跟过去只会拿到 403，然后播自己的错误提示音（整 24 秒，跟歌无关）。
+  var verifyUrl = function (url, quality, depth) {
+    depth = depth || 0
     return new Promise(function (resolve) {
       var settled = false
       var timer = setTimeout(function () { if (!settled) { settled = true; resolve(false) } }, CONFIG.verifyTimeout)
@@ -230,7 +234,15 @@
           clearTimeout(timer)
           if (err || !resp || !resp.statusCode) return resolve(false)
           var code = resp.statusCode
-          if (code >= 300 && code < 400) return resolve(true) // 重定向，通常是真音频
+          // 跟一次重定向再判。代理接口报错时也回 302，但指向的是错误页而不是音频
+          if (code >= 300 && code < 400) {
+            var loc = String((resp.headers && resp.headers.location) || '')
+            if (!loc || depth > 0) return resolve(false)
+            var next = loc
+            try { next = new URL(loc, url).href } catch (e) {}
+            verifyUrl(next, quality, 1).then(resolve, function () { resolve(false) })
+            return
+          }
           if (code >= 200 && code < 300) {
             // 国内那批 *.php?type=mp3&id= 代理对 HEAD 常常回 200 + application/json，
             // 那是接口在报错，不是音频；只认非文本型 content-type。
@@ -249,7 +261,8 @@
             resolve(!ctype || !/json|html|text\/plain/i.test(ctype))
             return
           }
-          resolve(code === 403 || code === 405 || code === 501)
+          // 跳转后的 403 不是防盗链，是目标页在拒绝，必须判死
+          resolve(depth === 0 && (code === 403 || code === 405 || code === 501))
         })
       } catch (e) {
         if (settled) return

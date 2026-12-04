@@ -201,6 +201,31 @@ const run = async () => {
     cases.push('ok  只有试听片段时报错')
   }
 
+  // 14. 302 指向错误页：代理接口报错时的真实形态，必须判死换源
+  {
+    const children = [stub('rr', music()), stub('ss', music())]
+    globalThis.__behavior = {
+      rr: () => Promise.resolve(OK + '/redirect-err'),
+      ss: () => Promise.resolve(OK + '/live'),
+    }
+    const state = loadEngine(children, P)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/live', '302 到错误页应判死，继续试下一个')
+    cases.push('ok  302 指向错误页被判死')
+  }
+
+  // 15. 正常的 302 到音频仍然放行，别把跟随改成一刀切
+  {
+    const children = [stub('tt', music())]
+    globalThis.__behavior = { tt: () => Promise.resolve(OK + '/redirect-ok') }
+    const state = loadEngine(children, P)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/redirect-ok')
+    cases.push('ok  正常 302 跟随后放行')
+  }
+
   await srv.close()
   console.log(cases.join('\n'))
   console.log('\n单元测试全部通过')
