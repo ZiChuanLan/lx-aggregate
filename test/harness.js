@@ -115,8 +115,9 @@ const makeMp3 = (seconds, opts = {}) => {
   const parts = []
   let tag = Buffer.alloc(0)
   if (opts.tlen) {
-    // ID3v2.3 + TLEN：很多源返回的正片就带这个，能直接读出整首时长
-    const payload = Buffer.concat([Buffer.from([0]), Buffer.from(String(Math.round(seconds * 1000))), Buffer.from([0])])
+    // ID3v2.3 + TLEN：很多源返回的文件就带这个。注意 TLEN 是元数据，测试允许它说谎。
+    const tlenSec = typeof opts.tlen === 'number' ? opts.tlen : seconds
+    const payload = Buffer.concat([Buffer.from([0]), Buffer.from(String(Math.round(tlenSec * 1000))), Buffer.from([0])])
     const frameBody = Buffer.concat([Buffer.from('TLEN'), Buffer.from([0, 0, 0, payload.length, 0, 0]), payload])
     const size = frameBody.length
     tag = Buffer.concat([
@@ -171,25 +172,71 @@ const makeOgg = (seconds, sampleRate = 44100) => {
   return buf
 }
 
+// 生成结构合法的 m4a：ftyp + mdat + moov(mvhd)。
+// faststart 时 moov 在前（前 256KB 就量得出），非 faststart 时 moov 在文件末尾 ——
+// 后者正是「窗口里只有 ftyp+mdat」的真实形态，曾经被回退到 mp3 帧扫描，60 秒量成 103 秒。
+const makeMp4 = (seconds, opts = {}) => {
+  const box = (type, payload) => {
+    const head = Buffer.alloc(8)
+    head.writeUInt32BE(8 + payload.length, 0)
+    head.write(type, 4, 'latin1')
+    return Buffer.concat([head, payload])
+  }
+  const ftyp = box('ftyp', Buffer.from('M4A isomM4A ', 'latin1'))
+  const body = Buffer.alloc(100)
+  body.writeUInt32BE(0, 0) // version 0 + flags
+  body.writeUInt32BE(1000, 12) // timescale
+  body.writeUInt32BE(Math.round(seconds * 1000), 16) // duration
+  const moov = box('moov', box('mvhd', body))
+  // mdat 里铺一段「看起来像 128k mp3 帧」的字节：真实 AAC 高熵数据同样会撞出帧同步。
+  // 旧逻辑找不到 mvhd 就退回 mp3 帧扫描，会把 60 秒的这首量成 150 秒然后直接采纳 ——
+  // 这正是「非 faststart m4a 假放行」的形态，测试必须能抓住它，不能只抓出 unverifiable。
+  const mdatBytes = Math.max(0, Math.round(seconds * 320000 / 8))
+  let tile = Buffer.alloc(417 * 16, 0)
+  for (let i = 0; i < tile.length; i += 417) { tile[i] = 0xff; tile[i + 1] = 0xfb; tile[i + 2] = 0x90; tile[i + 3] = 0x00 }
+  let fill = tile
+  while (fill.length < mdatBytes) fill = Buffer.concat([fill, fill])
+  const mdat = box('mdat', fill.subarray(0, mdatBytes))
+  const order = opts.faststart ? [ftyp, moov, mdat] : [ftyp, mdat, moov]
+  const buf = Buffer.concat(order)
+  buf.__seconds = seconds
+  return buf
+}
+
 // 本地探活端点：
 //   /clip60    合法完整的 60 秒 320k 文件（带 Content-Length）—— 试听片段的真实形态
 //   /clip60low 合法完整的 60 秒 32k 文件，chunked 无 Content-Length（240KB，一个窗口装得下）
 //   /full      正片 270 秒 320k
 //   /fulltlen  live chunked 无 Content-Length，但带 ID3 TLEN 标签
+//   /tlenlie   60 秒 320k，ID3 TLEN 却写 270 秒（元数据说谎）
+//   /m4a60     非 faststart 的 60 秒 m4a（moov 在文件末尾）
+//   /m4a270    非 faststart 的 270 秒 m4a，要取尾部才量得出
+//   /m4afast   faststart 的 270 秒 m4a（moov 在前，一个窗口就够）
+//   /chunkfull 270 秒 320k，chunked 且忽略 Range：返回 200 无长度，但拿到的是整个文件
 //   /dead 500，/short 100 字节，/long 5000 字节，/forbidden 403，/nocl chunked，/cfg* 返回 JSON 配置
 const startServer = async () => {
   const clip60 = makeMp3(60, { kbps: 320 })
   const clip60low = makeMp3(60, { kbps: 32 })
   const full = makeMp3(270, { kbps: 320 })
   const fullTlen = makeMp3(270, { kbps: 320, tlen: true })
+  const tlenLie = makeMp3(60, { kbps: 320, tlen: 270 })
   const ogg60 = makeOgg(60)
   const oggFull = makeOgg(270)
+  const m4a60 = makeMp4(60)
+  const m4a270 = makeMp4(270)
+  const m4aFast = makeMp4(270, { faststart: true })
   const payloads = {
     '/clip60': { buf: clip60, type: 'audio/mpeg', length: true },
     '/clip60low': { buf: clip60low, type: 'audio/mpeg', length: false },
     '/big': { buf: full, type: 'audio/mpeg', length: true },
     '/full': { buf: full, type: 'audio/mpeg', length: true },
     '/fulltlen': { buf: fullTlen, type: 'audio/mpeg', length: false },
+    '/tlenlie': { buf: tlenLie, type: 'audio/mpeg', length: true },
+    '/m4a60': { buf: m4a60, type: 'audio/mp4', length: true },
+    '/m4a270': { buf: m4a270, type: 'audio/mp4', length: true },
+    '/m4afast': { buf: m4aFast, type: 'audio/mp4', length: true },
+    // chunked 代理的真实形态：既没有 Content-Length，也不按 Range 分段，只能整首吐回来
+    '/chunkfull': { buf: full, type: 'audio/mpeg', length: false, range: false },
     '/ogg60': { buf: ogg60, type: 'audio/x-ogg', length: true },
     '/oggfull': { buf: oggFull, type: 'audio/x-ogg', length: true },
     '/nocl': { buf: Buffer.alloc(1200000), type: 'audio/mpeg', length: false },
@@ -239,15 +286,18 @@ const startServer = async () => {
     const keys = Object.keys(payloads).sort((a, b) => b.length - a.length)
     const hitKey = keys.find((k) => url.indexOf(k) === 0)
     const hit = hitKey ? payloads[hitKey] : { buf: full, type: 'audio/mpeg', length: true }
-    // 支持 Range：引擎只取前 256KB，测试里也别把 10MB 全传一遍
-    const m = /^bytes=0-(\d+)$/.exec(String(req.headers.range || ''))
-    if (m) {
-      const end = Math.min(Number(m[1]), hit.buf.length - 1)
-      const part = hit.buf.slice(0, end + 1)
+    // 支持 Range：引擎只取前 256KB，测试里也别把 10MB 全传一遍。
+    // bytes=N- 也要支持：非 faststart 的 m4a 要按 moov 偏移取尾部。
+    // range:false 的端点故意忽略 Range（chunked 代理的真实行为）。
+    const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''))
+    if (m && hit.range !== false) {
+      const start = Number(m[1])
+      const end = m[2] ? Math.min(Number(m[2]), hit.buf.length - 1) : hit.buf.length - 1
+      const part = hit.buf.slice(start, end + 1)
       res.writeHead(206, {
         'Content-Type': hit.type,
         'Content-Length': String(part.length),
-        'Content-Range': 'bytes 0-' + end + '/' + hit.buf.length,
+        'Content-Range': 'bytes ' + start + '-' + end + '/' + hit.buf.length,
       })
       res.end(req.method === 'HEAD' ? undefined : part)
       return
@@ -266,4 +316,4 @@ const startServer = async () => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg }
+module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4 }

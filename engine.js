@@ -5,7 +5,8 @@
  *   2. sources 声明用静态并集（不依赖线上 init 结果），handler 池动态填充（谁活下来用谁）。
  *   3. 请求按「声明音质匹配」排前面，队列 + 并发窗口竞速，首个成功即返回。
  *   4. 「成功」指量得出真实时长且不短于阈值：先看 musicInfo 的平台试听标记，再按 Range 取
- *      前 256KB 解析容器时长；算不出时长一律不采纳，宁可让用户看到换源失败。
+ *      前 256KB 解析容器时长（m4a 的 moov 在文件尾部时再取一段尾部；ID3 TLEN 只作交叉校验，
+ *      不单独作为依据）；算不出时长一律不采纳，宁可让用户看到换源失败。
  */
 ;(function () {
   'use strict'
@@ -317,12 +318,26 @@
     }
     return { size: 10 + size, tlen: tlen }
   }
-
-  // mp3：有 TLEN 用 TLEN，否则按窗口里的帧算平均码率再乘整首字节数（CBR/VBR 都成立）
-  var readMp3 = function (b, total) {
+  // mp3：按窗口里的帧算平均码率，再乘整首字节数（CBR/VBR 都成立）。
+  // ID3 TLEN 只是元数据：主播版、转码工具、甚至源站都会写错。它只能当参考，
+  // 必须和实测帧数对一遍；对不上就以实测为准，绝不单独拿 TLEN 下结论。
+  var readMp3 = function (b, total, whole) {
     var id3 = readId3(b)
-    if (id3.tlen > 0) return { seconds: id3.tlen, how: 'id3-tlen' }
-    var p = id3.size
+    var measured = mp3ByFrames(b, id3.size, total, whole)
+    if (!(id3.tlen > 0)) return measured
+    if (!measured) return null
+    var diff = Math.abs(id3.tlen - measured.seconds)
+    var tol = Math.max(5, Math.round(measured.seconds * 0.1))
+    if (diff > tol) {
+      return { seconds: measured.seconds, how: measured.how + ' (id3-tlen ' + id3.tlen + 's 与实测差 ' + diff + 's，按实测)' }
+    }
+    return { seconds: measured.seconds, how: 'id3-tlen+frames(' + measured.seconds + 's)' }
+  }
+
+  // whole：手上这份字节就是整个文件（服务端忽略 Range 回 200，或者文件本来就比窗口小）。
+  // 这时直接把窗口里的帧数算到底就是真实时长，不存在「读不满窗口」的问题。
+  var mp3ByFrames = function (b, skip, total, whole) {
+    var p = skip
     var frames = 0
     var dur = 0
     var bytes = 0
@@ -345,13 +360,11 @@
       p += len
     }
     if (!frames || !dur || !bytes) return null
-    var audioBytes = total > 0 ? total - id3.size : 0
-    if (!(audioBytes > 0)) {
-      // 不知道整首多大：只有「窗口就是完整文件」时才敢下结论（没取满 256KB 且正好停在帧边界）
-      if (!(b.length < HEAD_BYTES) || (b.length - p) > 8) return null
-      audioBytes = bytes
-    }
-    return { seconds: Math.round(audioBytes * dur / bytes), how: 'mp3-frames(' + frames + 'f/' + Math.round(bytes * 8 / dur / 1000) + 'kbps)' }
+    var kbps = Math.round(bytes * 8 / dur / 1000)
+    if (whole) return { seconds: Math.round(dur), how: 'mp3-frames(' + frames + 'f/' + kbps + 'kbps)' }
+    var audioBytes = total > 0 ? total - skip : 0
+    if (!(audioBytes > 0)) return null
+    return { seconds: Math.round(audioBytes * dur / bytes), how: 'mp3-frames(' + frames + 'f/' + kbps + 'kbps)' }
   }
 
   var readFlac = function (b) {
@@ -373,27 +386,56 @@
     return null
   }
 
-  var readMp4 = function (b) {
-    if (!(byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)) return null
-    var idx = -1
-    for (var i = 0; i + 8 < b.length; i++) {
-      if (byteAt(b, i) === 0x6d && byteAt(b, i + 1) === 0x76 && byteAt(b, i + 2) === 0x68 && byteAt(b, i + 3) === 0x64) { idx = i; break }
+  // mvhd 一定在 moov 里：先在给定区间内定位它，读出 timescale/duration
+  var findMvhd = function (b, from, to) {
+    var limit = Math.min(to, b.length)
+    for (var i = from; i + 8 <= limit; i++) {
+      if (byteAt(b, i) !== 0x6d || byteAt(b, i + 1) !== 0x76 || byteAt(b, i + 2) !== 0x68 || byteAt(b, i + 3) !== 0x64) continue
+      var timescale
+      var dur
+      if (byteAt(b, i + 4) === 1) {
+        if (i + 36 > b.length) return null
+        timescale = u32be(b, i + 24)
+        dur = u32be(b, i + 28) * 4294967296 + u32be(b, i + 32)
+      } else {
+        if (i + 24 > b.length) return null
+        timescale = u32be(b, i + 16)
+        dur = u32be(b, i + 20)
+      }
+      if (!(timescale > 0) || !(dur > 0)) return null
+      return { seconds: Math.round(dur / timescale), how: 'mp4-mvhd' }
     }
-    if (idx < 0) return null
-    var timescale
-    var dur
-    if (byteAt(b, idx + 4) === 1) {
-      timescale = u32be(b, idx + 24)
-      dur = u32be(b, idx + 28) * 4294967296 + u32be(b, idx + 32)
-    } else {
-      timescale = u32be(b, idx + 16)
-      dur = u32be(b, idx + 20)
-    }
-    if (!(timescale > 0) || !(dur > 0)) return null
-    return { seconds: Math.round(dur / timescale), how: 'mp4-mvhd' }
+    return null
   }
 
-  var readOgg = function (b, total) {
+  // m4a/mp4：faststart 把 moov 放在前面，256KB 窗口就够；非 faststart 的 moov 在文件末尾，
+  // 窗口里只有 ftyp+mdat，这时返回 needTail 并带上 moov 的偏移，由 probeUrl 再 Range 取尾部。
+  // 认得出是 mp4 就绝不再回退到 mp3 帧扫描 —— mdat 里的随机字节会被当成帧头，60 秒能量成两倍。
+  var readMp4 = function (b) {
+    if (!(byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)) return null
+    var p = 0
+    while (p + 8 <= b.length) {
+      var size = u32be(b, p)
+      var head = 8
+      if (size === 1) {
+        if (p + 16 > b.length) return { needTail: true, moovAt: 0 }
+        size = u32be(b, p + 8) * 4294967296 + u32be(b, p + 12)
+        head = 16
+      } else if (size === 0) {
+        size = b.length - p
+      }
+      if (!(size >= head)) return { needTail: true, moovAt: 0 }
+      if (byteAt(b, p + 4) === 0x6d && byteAt(b, p + 5) === 0x6f && byteAt(b, p + 6) === 0x6f && byteAt(b, p + 7) === 0x76) {
+        var mv = findMvhd(b, p + head, Math.min(p + size, b.length))
+        return mv || { needTail: true, moovAt: p }
+      }
+      if (p + size > b.length) return { needTail: true, moovAt: p + size }
+      p += size
+    }
+    return { needTail: true, moovAt: 0 }
+  }
+
+  var readOgg = function (b, total, whole) {
     // 采样率只在前两个 header packet 里，从字节特征找，别指望 Content-Type 说清是 vorbis 还是 flac-in-ogg
     var rate = 0
     for (var i = 0; i + 32 < b.length && i < 8192; i++) {
@@ -419,17 +461,20 @@
     }
     if (!(granule > 0)) return null
     var winSec = granule / rate
+    // whole = 整首都在手上，最后一个 granule 就是总样本数，不用再按偏移折算
+    if (whole) return { seconds: Math.round(winSec), how: 'ogg-granule' }
     if (total > 0 && lastEnd > 0) return { seconds: Math.round(winSec * total / lastEnd), how: 'ogg-granule' }
-    if (b.length < HEAD_BYTES) return { seconds: Math.round(winSec), how: 'ogg-granule' }
     return null
   }
 
   // 按字节特征认格式，不看 Content-Type（实测两者经常对不上）
-  var readAudio = function (b, total) {
+  var readAudio = function (b, total, whole) {
     if (!b || b.length < 16) return null
     if (byteAt(b, 0) === 0x66 && byteAt(b, 1) === 0x4c && byteAt(b, 2) === 0x61 && byteAt(b, 3) === 0x43) return readFlac(b)
-    if (byteAt(b, 0) === 0x4f && byteAt(b, 1) === 0x67 && byteAt(b, 2) === 0x67 && byteAt(b, 3) === 0x53) return readOgg(b, total)
-    return readMp4(b) || readMp3(b, total)
+    if (byteAt(b, 0) === 0x4f && byteAt(b, 1) === 0x67 && byteAt(b, 2) === 0x67 && byteAt(b, 3) === 0x53) return readOgg(b, total, whole)
+    // ftyp 开头就是 mp4 家族（m4a）：只走 mp4 解析，找得到 moov 就量，找不到再由 probeUrl 取尾部
+    if (byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70) return readMp4(b)
+    return readMp3(b, total, whole)
   }
 
   // 唯一决策入口：accept / reject，理由必须可读。算不出时长（unknown）按 reject 处理。
@@ -487,7 +532,24 @@
           if (CONFIG.minBytes > 0 && total > 0 && total < CONFIG.minBytes) return finish({ ok: false, reason: 'smaller-than-minBytes(' + total + 'B)' })
           var body = asBytes(resp.raw) || asBytes(resp.body)
           if (!body) return finish({ ok: false, reason: 'binary-unsupported' })
-          var audio = readAudio(body, total)
+          // 200 = 服务端忽略了 Range，拿到的就是整个文件（chunked 代理没有 Content-Length 正是这种）；
+          // 206 = 只有请求的那段窗口。两者「手上这份是不是整首」完全不同，混在一起要么误杀要么误放。
+          var whole = code === 200 || body.length < HEAD_BYTES
+          var audio = readAudio(body, total, whole)
+          // m4a 非 faststart：moov 在文件末尾，窗口里只有 ftyp+mdat。再取一段尾部来量，
+          // 绝不回退到 mp3 帧扫描（那条路会把 60 秒的 m4a 量成 103 秒然后采纳）。
+          if (audio && audio.needTail) {
+            if (whole || !(total > body.length)) return finish({ ok: false, reason: 'duration-unverifiable(moov-beyond-window)' })
+            var tailAt = audio.moovAt > body.length && audio.moovAt < total ? audio.moovAt : Math.max(0, total - TAIL_BYTES)
+            probeTail(url, tailAt).then(function (tail) {
+              var mv = tail ? findMvhd(tail, 0, tail.length) : null
+              var v = decide(mv, total, meta)
+              v.seconds = mv ? mv.seconds : 0
+              v.bytes = total
+              finish(v)
+            })
+            return
+          }
           var verdict = decide(audio, total, meta)
           verdict.seconds = audio ? audio.seconds : 0
           verdict.bytes = total || body.length
@@ -496,6 +558,32 @@
       } catch (e) {
         clearTimeout(timer)
         finish({ ok: false, reason: 'probe-error: ' + ((e && e.message) || e) })
+      }
+    })
+  }
+
+  // 非 faststart 的 m4a 把 moov 放在文件末尾。按顶层 atom 算出的 moov 偏移再取一段就够，
+  // 不必从头重拉。只认 206：服务端忽略 Range 回 200 说明它不按段给，这段字节不可信，判死更安全。
+  var TAIL_BYTES = 512 * 1024
+  var probeTail = function (url, start) {
+    return new Promise(function (resolve) {
+      var settled = false
+      var finish = function (v) { if (!settled) { settled = true; resolve(v) } }
+      var timer = setTimeout(function () { finish(null) }, CONFIG.verifyTimeout)
+      try {
+        lxRequest(url, {
+          method: 'get',
+          headers: { Range: 'bytes=' + start + '-' },
+          timeout: CONFIG.verifyTimeout,
+        }, function (err, resp) {
+          if (settled) return
+          clearTimeout(timer)
+          if (err || !resp || resp.statusCode !== 206) return finish(null)
+          finish(asBytes(resp.raw) || asBytes(resp.body))
+        })
+      } catch (e) {
+        clearTimeout(timer)
+        finish(null)
       }
     })
   }

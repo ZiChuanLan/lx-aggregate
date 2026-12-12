@@ -354,6 +354,77 @@ const run = async () => {
     cases.push('ok  ogg 容器按实测时长判定')
   }
 
+  // 23. 非 faststart 的 m4a（moov 在文件末尾）：必须按 mvhd 量，不能再回退到 mp3 帧扫描。
+  //     旧代码在 256KB 窗口找不到 mvhd 就扫 mdat 里的随机字节当 mp3 帧，60 秒能扫成 103 秒。
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/m4a60.mp4'),
+      bb: () => Promise.resolve(OK + '/m4a270.mp4'),
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/m4a270.mp4')
+    const ds = globalThis.__lx_agg__.last.decisions || []
+    const bad = ds.find((x) => x.source === 'aa')
+    assert.ok(bad && bad.verdict === 'reject' && /shorter-than-minSeconds\(60s/.test(bad.reason), '非 faststart 的 60 秒 m4a 应量出 60 秒并拒收，实际: ' + JSON.stringify(bad))
+    assert.strictEqual(bad.seconds, 60, '时长必须来自 mvhd，不能被 mp3 帧扫描带偏')
+    const good = ds.find((x) => x.source === 'bb')
+    assert.ok(good && good.verdict === 'accept' && /mp4-mvhd/.test(good.reason) && good.seconds >= 268, '270 秒 m4a 应按 moov 偏移取尾部量出时长并放行，实际: ' + JSON.stringify(good))
+    cases.push('ok  非 faststart m4a 走 moov（reject 60s / accept ' + good.seconds + 's）')
+  }
+
+  // 24. ID3 TLEN 说谎：60 秒的文件标签写 270 秒。TLEN 只是元数据，不许单独作为放行依据。
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/tlenlie.mp3'),
+      bb: () => Promise.resolve(OK + '/full.mp3'),
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/full.mp3')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'reject' && /shorter-than-minSeconds\(60s/.test(d.reason), 'TLEN=270000 的 60 秒文件必须按实测 60 秒拒收，实际: ' + JSON.stringify(d))
+    assert.strictEqual(d.seconds, 60, '应以实测帧数为准，而不是标签里的 270')
+    cases.push('ok  ID3 TLEN 说谎时按实测拒收（' + d.reason + '）')
+  }
+
+  // 25. chunked 且忽略 Range：服务端回 200 没有 Content-Length，但拿到的就是整个文件。
+  //     这时要按已读到的全部帧算时长，不能因为「读不满窗口」把正常正片判死。
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/chunkfull.mp3') }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/chunkfull.mp3', 'chunked 的完整正片应放行')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'accept' && d.seconds >= 268, 'chunked 整首应量出 270 秒，实际: ' + JSON.stringify(d))
+    cases.push('ok  chunked 无长度但整首在手上时放行（' + d.seconds + 's）')
+  }
+
+  // 26. 270 秒完整文件照旧放行：mp3（有长度）与 faststart m4a（moov 在前）都不能被新逻辑误杀
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/full.mp3') }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/full.mp3')
+    const d1 = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d1 && d1.verdict === 'accept' && d1.seconds >= 268, '270 秒 mp3 应放行，实际: ' + JSON.stringify(d1))
+
+    const state2 = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/m4afast.mp4') }
+    await sleep(30)
+    const url2 = await state2.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url2, OK + '/m4afast.mp4')
+    const d2 = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d2 && d2.verdict === 'accept' && /mp4-mvhd/.test(d2.reason) && d2.seconds >= 268, 'faststart 的 270 秒 m4a 应放行，实际: ' + JSON.stringify(d2))
+    cases.push('ok  270 秒完整 mp3/m4a 仍放行（' + d1.seconds + 's / ' + d2.seconds + 's）')
+  }
+
   await srv.close()
   console.log(cases.join('\n'))
   console.log('\n单元测试全部通过')
