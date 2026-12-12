@@ -11,3 +11,6 @@ web/cache/
 node_modules/
 .DS_Store
 *.log
+
+# 测试用的真实 ffmpeg 样本（test/fixtures.js 现场生成）
+test/.fixtures/
