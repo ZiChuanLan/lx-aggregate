@@ -5,8 +5,9 @@
  *   2. sources 声明用静态并集（不依赖线上 init 结果），handler 池动态填充（谁活下来用谁）。
  *   3. 请求按「声明音质匹配」排前面，队列 + 并发窗口竞速，首个成功即返回。
  *   4. 「成功」指量得出真实时长且不短于阈值：先看 musicInfo 的平台试听标记，再按 Range 取
- *      前 256KB 解析容器时长（m4a 的 moov 在文件尾部时再取一段尾部；ID3 TLEN 只作交叉校验，
- *      不单独作为依据）；算不出时长一律不采纳，宁可让用户看到换源失败。
+ *      前 256KB 解析容器时长。时长一律来自「采样表/帧数/分片时间线」，mvhd、ID3 TLEN 这类
+ *      头部印章只作交叉校验（伪造的会打架，按实测走）；m4a 的 moov 在文件尾部时再取一段尾部，
+ *      fMP4 读末尾分片的 tfdt。算不出时长一律不采纳，宁可让用户看到换源失败。
  */
 ;(function () {
   'use strict'
@@ -386,53 +387,318 @@
     return null
   }
 
-  // mvhd 一定在 moov 里：先在给定区间内定位它，读出 timescale/duration
-  var findMvhd = function (b, from, to) {
-    var limit = Math.min(to, b.length)
-    for (var i = from; i + 8 <= limit; i++) {
-      if (byteAt(b, i) !== 0x6d || byteAt(b, i + 1) !== 0x76 || byteAt(b, i + 2) !== 0x68 || byteAt(b, i + 3) !== 0x64) continue
-      var timescale
-      var dur
-      if (byteAt(b, i + 4) === 1) {
-        if (i + 36 > b.length) return null
-        timescale = u32be(b, i + 24)
-        dur = u32be(b, i + 28) * 4294967296 + u32be(b, i + 32)
-      } else {
-        if (i + 24 > b.length) return null
-        timescale = u32be(b, i + 16)
-        dur = u32be(b, i + 20)
-      }
-      if (!(timescale > 0) || !(dur > 0)) return null
-      return { seconds: Math.round(dur / timescale), how: 'mp4-mvhd' }
+  // mp4 的盒子都是 [size(4)][type(4)][payload]：size==1 表示 64 位 largesize，size==0 表示到文件尾
+  var BOX_AT = function (b, p) {
+    if (p + 8 > b.length) return null
+    var size = u32be(b, p)
+    var head = 8
+    if (size === 1) {
+      if (p + 16 > b.length) return null
+      size = u32be(b, p + 8) * 4294967296 + u32be(b, p + 12)
+      head = 16
+    } else if (size === 0) {
+      size = b.length - p
     }
-    return null
+    if (!(size >= head)) return null
+    return {
+      type: String.fromCharCode(byteAt(b, p + 4), byteAt(b, p + 5), byteAt(b, p + 6), byteAt(b, p + 7)),
+      head: head,
+      end: p + size,
+      trunc: p + size > b.length,
+    }
+  }
+  var walkBox = function (b, from, to, fn) {
+    var p = from
+    var limit = Math.min(to, b.length)
+    while (p + 8 <= limit) {
+      var x = BOX_AT(b, p)
+      if (!x) return
+      if (fn(x.type, p + x.head, Math.min(x.end, b.length), x)) return
+      if (x.trunc) return
+      p = x.end
+    }
+  }
+  var fourcc = function (b, p) { return String.fromCharCode(byteAt(b, p), byteAt(b, p + 1), byteAt(b, p + 2), byteAt(b, p + 3)) }
+
+  // mvhd/mdhd 的 timescale+duration：v0 是 32 位，v1 是 64 位
+  var readTime = function (b, from, v, tsAt, durAt) {
+    var ts = u32be(b, from + tsAt)
+    var du = v === 1 ? u32be(b, from + durAt) * 4294967296 + u32be(b, from + durAt + 4) : u32be(b, from + durAt)
+    if (!(ts > 0)) return null
+    return { timescale: ts, seconds: du > 0 ? du / ts : 0 }
+  }
+
+  // 音轨：mdhd 给媒体时间基，stts 给「样本数 × 每样本时长」（真正决定播放长度），stsz 给音频字节数
+  var readTrak = function (b, from, to) {
+    var info = { handler: '', mediaTs: 0, mediaSec: 0, sttsSec: 0, samples: 0, audioBytes: 0 }
+    walkBox(b, from, to, function (type, cfrom, cto) {
+      if (type !== 'mdia') return
+      walkBox(b, cfrom, cto, function (t2, f2, to2) {
+        if (t2 === 'mdhd') {
+          var r = readTime(b, f2, byteAt(b, f2), 12, 16)
+          if (!r) r = readTime(b, f2, 1, 20, 24)
+          if (r) { info.mediaTs = r.timescale; info.mediaSec = r.seconds }
+          return
+        }
+        if (t2 === 'hdlr') { info.handler = fourcc(b, f2 + 8); return }
+        if (t2 !== 'minf') return
+        walkBox(b, f2, to2, function (t3, f3, to3) {
+          if (t3 !== 'stbl') return
+          walkBox(b, f3, to3, function (t4, f4) {
+            if (t4 === 'stts') {
+              var n = Math.min(u32be(b, f4 + 4), 4096)
+              var sum = 0
+              var cnt = 0
+              for (var i = 0; i < n; i++) {
+                var q = f4 + 8 + i * 8
+                if (q + 8 > b.length) { cnt = 0; break }
+                cnt += u32be(b, q)
+                sum += u32be(b, q) * u32be(b, q + 4)
+              }
+              if (cnt > 0 && info.mediaTs > 0) { info.samples = cnt; info.sttsSec = sum / info.mediaTs }
+              return
+            }
+            if (t4 === 'stsz') {
+              var uni = u32be(b, f4 + 4)
+              var sc = u32be(b, f4 + 8)
+              if (uni > 0) { info.audioBytes = uni * sc; return }
+              var total = 0
+              for (var j = 0; j < sc; j++) {
+                var q2 = f4 + 12 + j * 4
+                if (q2 + 4 > b.length) { total = 0; break }
+                total += u32be(b, q2)
+              }
+              info.audioBytes = total
+            }
+          })
+        })
+      })
+    })
+    return info
+  }
+
+  // moov：mvhd 头部时长 + 各音轨采样表 + 分片模板（mvex/trex/mehd）
+  var readMoov = function (b, from, to) {
+    var out = { movieSec: 0, tracks: [], fragmented: false, mehdSec: 0, trexDur: 0 }
+    walkBox(b, from, to, function (type, cfrom, cto) {
+      if (type === 'mvhd') {
+        var r = readTime(b, cfrom, byteAt(b, cfrom), 12, 16)
+        if (!r) r = readTime(b, cfrom, 1, 20, 24)
+        if (r) out.movieSec = r.seconds
+        return
+      }
+      if (type === 'trak') { out.tracks.push(readTrak(b, cfrom, cto)); return }
+      if (type !== 'mvex') return
+      out.fragmented = true
+      walkBox(b, cfrom, cto, function (t2, f2) {
+        if (t2 === 'trex') {
+          var d = u32be(b, f2 + 12)
+          if (d > 0 && !out.trexDur) out.trexDur = d
+          return
+        }
+        if (t2 === 'mehd') {
+          var v = byteAt(b, f2)
+          var dur = v === 1 ? u32be(b, f2 + 4) * 4294967296 + u32be(b, f2 + 8) : u32be(b, f2 + 4)
+          if (dur > 0) out.mehdSec = dur
+        }
+      })
+    })
+    return out
+  }
+
+  // sidx：分片索引，reference 里的 subsegment_duration 累加起来就是总时长
+  var readSidx = function (b, from, to) {
+    var v = byteAt(b, from)
+    var ts = u32be(b, from + 8)
+    if (!(ts > 0)) return 0
+    var q = from + (v === 1 ? 32 : 24)
+    var count = u32be(b, q - 4) & 0xffff
+    if (!(count > 0) || count > 8192) return 0
+    var sum = 0
+    for (var i = 0; i < count; i++) {
+      var at = q + i * 12
+      if (at + 12 > Math.min(to, b.length)) return 0
+      sum += u32be(b, at + 4)
+    }
+    return sum > 0 ? sum / ts : 0
+  }
+
+  // moof：tfdt 给这一片的起始时间，trun/tfhd 给这一片的样本时长
+  var readMoof = function (b, from, to, trexDur) {
+    var out = { tfdt: -1, dur: 0, samples: 0 }
+    walkBox(b, from, to, function (type, cfrom, cto) {
+      if (type !== 'traf') return
+      var defDur = trexDur || 0
+      var tfdt = -1
+      var truns = []
+      walkBox(b, cfrom, cto, function (t2, f2, to2) {
+        if (t2 === 'tfhd') {
+          var flags = u32be(b, f2) & 0xffffff
+          var q = f2 + 8
+          if (flags & 0x000001) q += 8
+          if (flags & 0x000002) q += 4
+          if ((flags & 0x000008) && q + 4 <= b.length) {
+            var d = u32be(b, q)
+            if (d > 0) defDur = d
+          }
+          return
+        }
+        if (t2 === 'tfdt') {
+          tfdt = byteAt(b, f2) === 1
+            ? u32be(b, f2 + 4) * 4294967296 + u32be(b, f2 + 8)
+            : u32be(b, f2 + 4)
+          return
+        }
+        if (t2 === 'trun') truns.push(f2)
+      })
+      if (tfdt >= 0) out.tfdt = out.tfdt < 0 ? tfdt : Math.min(out.tfdt, tfdt)
+      for (var i = 0; i < truns.length; i++) {
+        var f = truns[i]
+        var fl = u32be(b, f) & 0xffffff
+        var count = u32be(b, f + 4)
+        var q2 = f + 8
+        if (fl & 0x000001) q2 += 4
+        if (fl & 0x000004) q2 += 4
+        var stride = 4 * ((fl & 0x100 ? 1 : 0) + (fl & 0x200 ? 1 : 0) + (fl & 0x400 ? 1 : 0) + (fl & 0x800 ? 1 : 0))
+        out.samples += count
+        if ((fl & 0x000100) && stride > 0) {
+          var sum = 0
+          var ok = true
+          for (var j = 0; j < count; j++) {
+            var at = q2 + j * stride
+            if (at + 4 > b.length) { ok = false; break }
+            sum += u32be(b, at)
+          }
+          out.dur += ok ? sum : count * defDur
+        } else {
+          out.dur += count * defDur
+        }
+      }
+    })
+    return out
+  }
+
+  // 时长判定：采样表（stts）才是播放长度，mvhd 只是头部印章。
+  // 只改 mvhd 的伪造文件（60 秒改成 270 秒，或反过来）在这里必然和采样表打架，以采样表为准。
+  var moovDuration = function (moov) {
+    var track = null
+    var i
+    for (i = 0; i < moov.tracks.length; i++) {
+      if (moov.tracks[i].handler === 'soun' && (moov.tracks[i].sttsSec > 0 || moov.tracks[i].mediaSec > 0)) { track = moov.tracks[i]; break }
+    }
+    if (!track) {
+      for (i = 0; i < moov.tracks.length; i++) {
+        if (moov.tracks[i].sttsSec > 0 || moov.tracks[i].mediaSec > 0) { track = moov.tracks[i]; break }
+      }
+    }
+    if (!track) return null
+    var table = track.sttsSec > 0 ? track.sttsSec : track.mediaSec
+    if (!(table > 0)) return null
+    var sec = Math.round(table)
+    if (moov.movieSec > 0) {
+      var tol = Math.max(5, table * 0.1)
+      if (Math.abs(moov.movieSec - table) > tol) {
+        return { seconds: sec, how: 'mp4-stts(' + sec + 's; mvhd 写的是 ' + Math.round(moov.movieSec) + 's，对不上，按采样表)' }
+      }
+    }
+    return { seconds: sec, how: 'mp4-stts(' + sec + 's)' }
+  }
+
+  // 采样表给出的时长要能对上实际音频字节：推出的码率跑出人耳档位就说明数字不可信
+  var bytesPlausible = function (bytes, seconds) {
+    if (!(bytes > 0) || !(seconds > 0)) return true
+    var kbps = bytes * 8 / seconds / 1000
+    return kbps >= 8 && kbps <= 12000
   }
 
   // m4a/mp4：faststart 把 moov 放在前面，256KB 窗口就够；非 faststart 的 moov 在文件末尾，
   // 窗口里只有 ftyp+mdat，这时返回 needTail 并带上 moov 的偏移，由 probeUrl 再 Range 取尾部。
+  // fMP4（moof 在前）没有采样表，时长走 sidx / mehd / tfdt 时间线。
   // 认得出是 mp4 就绝不再回退到 mp3 帧扫描 —— mdat 里的随机字节会被当成帧头，60 秒能量成两倍。
-  var readMp4 = function (b) {
-    if (!(byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)) return null
+  var readMp4 = function (b, total, whole) {
+    var head0 = BOX_AT(b, 0)
+    if (!head0) return null
+    if (head0.type !== 'moov' && !(byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)) return null
+    var moovAt = -1
+    var moov = null
+    var sidxSec = 0
+    var mdatBytes = 0
+    var fragDur = 0
+    var fragCount = 0
+    var lastTfdt = -1
+    var lastFragDur = 0
+    var nextAt = 0
     var p = 0
     while (p + 8 <= b.length) {
-      var size = u32be(b, p)
-      var head = 8
-      if (size === 1) {
-        if (p + 16 > b.length) return { needTail: true, moovAt: 0 }
-        size = u32be(b, p + 8) * 4294967296 + u32be(b, p + 12)
-        head = 16
-      } else if (size === 0) {
-        size = b.length - p
+      var x = BOX_AT(b, p)
+      if (!x) break
+      if (x.type === 'moov') {
+        moovAt = p
+        if (x.trunc) break
+        moov = readMoov(b, p + x.head, x.end)
+      } else if (x.type === 'sidx') {
+        var s = readSidx(b, p + x.head, x.end)
+        if (s > sidxSec) sidxSec = s
+      } else if (x.type === 'mdat') {
+        mdatBytes += x.end - p - x.head
+      } else if (x.type === 'moof') {
+        var m = readMoof(b, p + x.head, Math.min(x.end, b.length), moov ? moov.trexDur : 0)
+        if (m.dur > 0) { fragDur += m.dur; fragCount++; lastFragDur = m.dur; if (m.tfdt >= 0) lastTfdt = m.tfdt }
       }
-      if (!(size >= head)) return { needTail: true, moovAt: 0 }
-      if (byteAt(b, p + 4) === 0x6d && byteAt(b, p + 5) === 0x6f && byteAt(b, p + 6) === 0x6f && byteAt(b, p + 7) === 0x76) {
-        var mv = findMvhd(b, p + head, Math.min(p + size, b.length))
-        return mv || { needTail: true, moovAt: p }
-      }
-      if (p + size > b.length) return { needTail: true, moovAt: p + size }
-      p += size
+      if (x.trunc) { nextAt = x.end; break }
+      p = x.end
     }
-    return { needTail: true, moovAt: 0 }
+    if (!moov) {
+      // moov 在窗口后面：给出它的偏移（截断那个盒子的 end 就是下一个盒子的起点），
+      // 让 probeUrl 取尾部（非 faststart 的常见形态）
+      return { needTail: 'moov', moovAt: moovAt >= 0 ? moovAt : nextAt }
+    }
+    // 整个文件多大：有 Content-Range/Content-Length 就用它，否则用窗口里看到的 mdat
+    var fileBytes = total > 0 ? total : mdatBytes
+    // 1) sidx / mehd：分片索引或头部声明的总时长
+    if (sidxSec > 0 && bytesPlausible(fileBytes, sidxSec)) return { seconds: Math.round(sidxSec), how: 'mp4-sidx(' + Math.round(sidxSec) + 's)' }
+    if (moov.mehdSec > 0) {
+      var mehdTs = moov.tracks.length && moov.tracks[0].mediaTs ? moov.tracks[0].mediaTs : 0
+      var mehdSec = mehdTs > 0 && moov.mehdSec / (moov.movieSec || 1) > 1000 ? moov.mehdSec / mehdTs : moov.mehdSec
+      if (bytesPlausible(fileBytes, mehdSec)) return { seconds: Math.round(mehdSec), how: 'mp4-mehd(' + Math.round(mehdSec) + 's)' }
+    }
+    // 2) 普通 m4a：采样表时长 + 字节交叉校验
+    var d = moovDuration(moov)
+    var trackBytes = 0
+    for (var i = 0; i < moov.tracks.length; i++) trackBytes += moov.tracks[i].audioBytes || 0
+    if (d) {
+      if (bytesPlausible(trackBytes || fileBytes, d.seconds)) return d
+      return null
+    }
+    // 3) fMP4：moov 里没有采样表，时长只能从分片时间线来
+    if (!moov.fragmented && !fragCount) return null
+    var ts = 0
+    for (var j = 0; j < moov.tracks.length; j++) {
+      if (moov.tracks[j].mediaTs > 0 && (!moov.tracks[j].handler || moov.tracks[j].handler === 'soun')) { ts = moov.tracks[j].mediaTs; break }
+    }
+    if (!whole) {
+      // 窗口里只装了几片，tfdt 走到哪儿都说明不了总长 —— 要读最后一片
+      if (!(ts > 0) || !(total > b.length) || !fragCount) return null
+      return { needTail: 'frag', mediaTs: ts, trexDur: moov.trexDur }
+    }
+    var sec = lastTfdt >= 0 ? (lastTfdt + lastFragDur) / ts : fragDur / ts
+    if (sec > 0 && bytesPlausible(fileBytes, sec)) return { seconds: Math.round(sec), how: 'mp4-tfdt(' + Math.round(sec) + 's)' }
+    return null
+  }
+
+  // 尾部片段里的最后一个 moof：tfdt + 这一片的时长 = 总时长（分片是连续的）
+  var fragTailSeconds = function (b, ts, trexDur) {
+    if (!(ts > 0)) return 0
+    var last = null
+    for (var i = 4; i + 8 <= b.length; i++) {
+      if (byteAt(b, i) !== 0x6d || byteAt(b, i + 1) !== 0x6f || byteAt(b, i + 2) !== 0x6f || byteAt(b, i + 3) !== 0x66) continue
+      var x = BOX_AT(b, i - 4)
+      if (!x || x.type !== 'moof') continue
+      var m = readMoof(b, i - 4 + x.head, Math.min(x.end, b.length), trexDur)
+      if (m.tfdt >= 0 && m.dur > 0 && (!last || m.tfdt >= last.tfdt)) last = m
+    }
+    if (!last) return 0
+    return Math.round((last.tfdt + last.dur) / ts)
   }
 
   var readOgg = function (b, total, whole) {
@@ -473,7 +739,7 @@
     if (byteAt(b, 0) === 0x66 && byteAt(b, 1) === 0x4c && byteAt(b, 2) === 0x61 && byteAt(b, 3) === 0x43) return readFlac(b)
     if (byteAt(b, 0) === 0x4f && byteAt(b, 1) === 0x67 && byteAt(b, 2) === 0x67 && byteAt(b, 3) === 0x53) return readOgg(b, total, whole)
     // ftyp 开头就是 mp4 家族（m4a）：只走 mp4 解析，找得到 moov 就量，找不到再由 probeUrl 取尾部
-    if (byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70) return readMp4(b)
+    if (byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70) return readMp4(b, total, whole)
     return readMp3(b, total, whole)
   }
 
@@ -489,7 +755,8 @@
         return { ok: false, reason: 'shorter-than-api-interval(' + sec + 's vs ' + meta.expect + 's' + (meta.vip ? ' ' + meta.flags.join(' ') : '') + ')' }
       }
     }
-    if (min > 0 && sec < min) return { ok: false, reason: 'shorter-than-minSeconds(' + sec + 's < ' + min + 's)' }
+    // 判死的理由里带上量法：伪造 mvhd 这类冲突只有看到「按采样表」才知道判据生效了
+    if (min > 0 && sec < min) return { ok: false, reason: 'shorter-than-minSeconds(' + sec + 's < ' + min + 's)' + (audio.how ? ' [' + audio.how + ']' : '') }
     return { ok: true, reason: audio.how + ' ' + sec + 's' }
   }
 
@@ -536,15 +803,25 @@
           // 206 = 只有请求的那段窗口。两者「手上这份是不是整首」完全不同，混在一起要么误杀要么误放。
           var whole = code === 200 || body.length < HEAD_BYTES
           var audio = readAudio(body, total, whole)
-          // m4a 非 faststart：moov 在文件末尾，窗口里只有 ftyp+mdat。再取一段尾部来量，
-          // 绝不回退到 mp3 帧扫描（那条路会把 60 秒的 m4a 量成 103 秒然后采纳）。
+          // 窗口里量不出来时分两条尾巴：
+          //   moov —— 非 faststart 的 m4a，moov 在文件末尾，按 atom 头算出的偏移去取；
+          //   frag —— fMP4，moov 里没有采样表，要读最后一片的 tfdt 才知道总时长。
           if (audio && audio.needTail) {
-            if (whole || !(total > body.length)) return finish({ ok: false, reason: 'duration-unverifiable(moov-beyond-window)' })
-            var tailAt = audio.moovAt > body.length && audio.moovAt < total ? audio.moovAt : Math.max(0, total - TAIL_BYTES)
+            if (whole || !(total > body.length)) return finish({ ok: false, reason: 'duration-unverifiable(' + audio.needTail + '-beyond-window)' })
+            var tailAt = audio.needTail === 'moov' && audio.moovAt > body.length && audio.moovAt < total
+              ? audio.moovAt
+              : Math.max(0, total - TAIL_BYTES)
             probeTail(url, tailAt).then(function (tail) {
-              var mv = tail ? findMvhd(tail, 0, tail.length) : null
-              var v = decide(mv, total, meta)
-              v.seconds = mv ? mv.seconds : 0
+              var got = null
+              if (audio.needTail === 'moov') {
+                got = tail ? readMp4(tail, total, false) : null
+                if (got && got.needTail) got = null
+              } else {
+                var sec = tail ? fragTailSeconds(tail, audio.mediaTs, audio.trexDur) : 0
+                if (sec > 0) got = { seconds: sec, how: 'mp4-tfdt(' + sec + 's)' }
+              }
+              var v = decide(got, total, meta)
+              v.seconds = got ? got.seconds : 0
               v.bytes = total
               finish(v)
             })

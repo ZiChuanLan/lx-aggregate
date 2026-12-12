@@ -129,6 +129,20 @@ node build.js --exclude sixyin,fish
 
 `sources/lx-music-source` 不在的话 `build.js` 会自己 clone。拉取失败只告警，用本地副本接着跑。
 
+### 同一 commit 的产物为什么可能不一样
+
+产物内容不只取决于本仓库的 commit，还取决于两个外部输入：上游仓库的 HEAD，以及 `health-status` 分支当天的状态。所以「12 个音源 / 1144 KB」和「19 个音源 / 1497 KB」这种差异，先看下面三行锚点，别先怀疑代码：
+
+```
+打包完成: dist/lx-aggregate.js  1144 KB  (12 个音源)
+  上游: 2792bff9 chore: 更新 xinghai 到 v3.2.23
+  健康状态: 2026-12-12 01:10
+```
+
+同样三行也会写进产物头部（`/* 构建锚点: ... */`），拿到别人的 dist 可以直接对。要完全跳过健康过滤就用 `--all`（日志里会写「已跳过」）；要固定上游输入，就先 `npm run update` 再用日志里的 upstream 短 sha 记录。
+
+`sources/lx-music-source` 必须是**有效的 git 仓库**。`.git` 是空目录、或者 clone 到一半断掉时，git 会往上层找到本仓库自己，`build.js` 以前只看 `.git` 存不存在，于是把它当成「已 clone」：既不会重新拉，健康状态也拉不到，产物里塞的是本机残留的旧音源（实测多出 `ikun`、`sixyin` 两个上游已经下线的源，外加 5 个本该被健康过滤剔掉的源）。现在构建会直接失败并提示删掉目录重跑，不再默默打出对不上的数字。
+
 ## 健康过滤
 
 上游的 `probe.py` 每天北京时间 01:00 探一轮，把每个源的健康度写进 `health-status` 分支的 `health-state.json`，取值是 `可用 / 异常 / 失效 / 无法探测`。

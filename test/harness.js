@@ -172,9 +172,10 @@ const makeOgg = (seconds, sampleRate = 44100) => {
   return buf
 }
 
-// 生成结构合法的 m4a：ftyp + mdat + moov(mvhd)。
-// faststart 时 moov 在前（前 256KB 就量得出），非 faststart 时 moov 在文件末尾 ——
-// 后者正是「窗口里只有 ftyp+mdat」的真实形态，曾经被回退到 mp3 帧扫描，60 秒量成 103 秒。
+// 生成结构合法的 m4a：ftyp + moov(mvhd + trak(mdia(mdhd/hdlr/minf(stbl(stsd/stts/stsz))))) + mdat。
+// 采样表（stts）写的是真实样本数，mvhd 的时长可以用 opts.mvhdSeconds 单独伪造 ——
+// 复验里「60 秒文件把 mvhd 改成 270」和「270 秒文件把 mvhd 改成 60」就是这么造出来的。
+// faststart 时 moov 在前（前 256KB 就量得出），非 faststart 时 moov 在文件末尾。
 const makeMp4 = (seconds, opts = {}) => {
   const box = (type, payload) => {
     const head = Buffer.alloc(8)
@@ -182,24 +183,136 @@ const makeMp4 = (seconds, opts = {}) => {
     head.write(type, 4, 'latin1')
     return Buffer.concat([head, payload])
   }
-  const ftyp = box('ftyp', Buffer.from('M4A isomM4A ', 'latin1'))
-  const body = Buffer.alloc(100)
-  body.writeUInt32BE(0, 0) // version 0 + flags
-  body.writeUInt32BE(1000, 12) // timescale
-  body.writeUInt32BE(Math.round(seconds * 1000), 16) // duration
-  const moov = box('moov', box('mvhd', body))
+  const sampleRate = 44100
+  const spf = 1024
+  const samples = Math.round(seconds * sampleRate / spf)
+  const realSec = samples * spf / sampleRate
+  const audioBytes = Math.round(seconds * (opts.kbps || 320) * 1000 / 8)
+  const sampleSize = Math.floor(audioBytes / samples)
+  const mdatBytes = sampleSize * samples
+  const mvhdSec = typeof opts.mvhdSeconds === 'number' ? opts.mvhdSeconds : realSec
+
+  const mvhdBody = Buffer.alloc(100)
+  mvhdBody.writeUInt32BE(0, 0) // version 0 + flags
+  mvhdBody.writeUInt32BE(1000, 12) // movie timescale
+  mvhdBody.writeUInt32BE(Math.round(mvhdSec * 1000), 16) // 头部时长（可伪造）
+  const mvhd = box('mvhd', mvhdBody)
+
+  const mdhdBody = Buffer.alloc(24)
+  mdhdBody.writeUInt32BE(0, 0)
+  mdhdBody.writeUInt32BE(sampleRate, 12) // media timescale
+  mdhdBody.writeUInt32BE(Math.round(realSec * sampleRate), 16) // 采样表推得出来，这个不伪造
+  const mdhd = box('mdhd', mdhdBody)
+
+  const hdlrBody = Buffer.alloc(24)
+  hdlrBody.write('soun', 8, 'latin1')
+  const hdlr = box('hdlr', hdlrBody)
+
+  const sttsBody = Buffer.alloc(16)
+  sttsBody.writeUInt32BE(1, 4) // entry_count
+  sttsBody.writeUInt32BE(samples, 8) // count
+  sttsBody.writeUInt32BE(spf, 12) // delta
+  const stts = box('stts', sttsBody)
+
+  const stszBody = Buffer.alloc(12)
+  stszBody.writeUInt32BE(sampleSize, 4) // 统一样本大小
+  stszBody.writeUInt32BE(samples, 8)
+  const stsz = box('stsz', stszBody)
+
+  const stbl = box('stbl', Buffer.concat([box('stsd', Buffer.alloc(8)), stts, stsz]))
+  const trak = box('trak', Buffer.concat([box('tkhd', Buffer.alloc(84)), box('mdia', Buffer.concat([mdhd, hdlr, box('minf', stbl)]))]))
+  const moov = box('moov', Buffer.concat([mvhd, trak]))
+
   // mdat 里铺一段「看起来像 128k mp3 帧」的字节：真实 AAC 高熵数据同样会撞出帧同步。
-  // 旧逻辑找不到 mvhd 就退回 mp3 帧扫描，会把 60 秒的这首量成 150 秒然后直接采纳 ——
-  // 这正是「非 faststart m4a 假放行」的形态，测试必须能抓住它，不能只抓出 unverifiable。
-  const mdatBytes = Math.max(0, Math.round(seconds * 320000 / 8))
+  // 旧逻辑找不到 mvhd 就退回 mp3 帧扫描，会把 60 秒的这首量成 150 秒然后直接采纳。
   let tile = Buffer.alloc(417 * 16, 0)
   for (let i = 0; i < tile.length; i += 417) { tile[i] = 0xff; tile[i + 1] = 0xfb; tile[i + 2] = 0x90; tile[i + 3] = 0x00 }
   let fill = tile
   while (fill.length < mdatBytes) fill = Buffer.concat([fill, fill])
   const mdat = box('mdat', fill.subarray(0, mdatBytes))
+
+  const ftyp = box('ftyp', Buffer.from('M4A isomM4A ', 'latin1'))
   const order = opts.faststart ? [ftyp, moov, mdat] : [ftyp, mdat, moov]
   const buf = Buffer.concat(order)
-  buf.__seconds = seconds
+  buf.__seconds = realSec
+  return buf
+}
+
+// 生成 fMP4（分片 m4a）：moov 只有模板（mvhd 时长 0、mvex/trex），真实时长在分片时间线里。
+// 每片 = moof(mfhd + traf(tfhd/tfdt/trun)) + mdat；opts.sidx 额外写一个分片索引。
+const makeFmp4 = (seconds, opts = {}) => {
+  const box = (type, payload) => {
+    const head = Buffer.alloc(8)
+    head.writeUInt32BE(8 + payload.length, 0)
+    head.write(type, 4, 'latin1')
+    return Buffer.concat([head, payload])
+  }
+  const sampleRate = 44100
+  const spf = 1024
+  const fragSec = opts.fragSec || 2
+  const frags = Math.max(1, Math.round(seconds / fragSec))
+  const samplesPerFrag = Math.round(fragSec * sampleRate / spf)
+  const mdatPerFrag = Math.round(fragSec * 320000 / 8)
+
+  const mvhdBody = Buffer.alloc(100)
+  mvhdBody.writeUInt32BE(1000, 12)
+  mvhdBody.writeUInt32BE(0, 16) // 分片文件的 mvhd 时长就是 0
+  const mdhdBody = Buffer.alloc(24)
+  mdhdBody.writeUInt32BE(sampleRate, 12)
+  const hdlrBody = Buffer.alloc(24)
+  hdlrBody.write('soun', 8, 'latin1')
+  const stbl = box('stbl', box('stsd', Buffer.alloc(8)))
+  const trak = box('trak', Buffer.concat([box('tkhd', Buffer.alloc(84)), box('mdia', Buffer.concat([box('mdhd', mdhdBody), box('hdlr', hdlrBody), box('minf', stbl)]))]))
+  const trexBody = Buffer.alloc(24)
+  trexBody.writeUInt32BE(1, 4) // track_ID
+  trexBody.writeUInt32BE(1, 8) // default_sample_description_index
+  trexBody.writeUInt32BE(spf, 12) // default_sample_duration
+  const moov = box('moov', Buffer.concat([box('mvhd', mvhdBody), trak, box('mvex', box('trex', trexBody))]))
+
+  const ftyp = box('ftyp', Buffer.from('iso5iso5', 'latin1'))
+  const parts = [ftyp]
+  if (opts.sidx !== false) {
+    const entries = []
+    for (let i = 0; i < frags; i++) {
+      const e = Buffer.alloc(12)
+      e.writeUInt32BE(mdatPerFrag + 8, 0) // reference_type=0 + reference_size
+      e.writeUInt32BE(samplesPerFrag * spf, 4) // subsegment_duration（媒体时间基）
+      e.writeUInt32BE(0x90000000, 8) // starts_with_SAP
+      entries.push(e)
+    }
+    const s = Buffer.alloc(24)
+    s.writeUInt32BE(0, 0) // version 0 + flags
+    s.writeUInt32BE(1, 4) // reference_ID
+    s.writeUInt32BE(sampleRate, 8) // timescale
+    s.writeUInt32BE(0, 12) // earliest_presentation_time
+    s.writeUInt32BE(0, 16) // first_offset
+    s.writeUInt16BE(frags, 22) // reference_count（20 是 reserved）
+    parts.push(box('sidx', Buffer.concat([s].concat(entries))))
+  }
+  parts.push(moov)
+
+  for (let i = 0; i < frags; i++) {
+    const mfhdBody = Buffer.alloc(8)
+    mfhdBody.writeUInt32BE(i + 1, 4) // sequence_number
+    const tfhdBody = Buffer.alloc(8)
+    tfhdBody.writeUInt32BE(0x020000, 0) // default-base-is-moof，不带默认时长
+    tfhdBody.writeUInt32BE(1, 4) // track_ID
+    const tfdtBody = Buffer.alloc(8)
+    tfdtBody.writeUInt32BE(samplesPerFrag * spf * i, 4) // baseMediaDecodeTime
+    const trunHead = Buffer.alloc(12)
+    trunHead.writeUInt32BE(0x000101, 0) // data-offset + per-sample duration
+    trunHead.writeUInt32BE(samplesPerFrag, 4) // sample_count
+    const dur = Buffer.alloc(4 * samplesPerFrag)
+    for (let j = 0; j < samplesPerFrag; j++) dur.writeUInt32BE(spf, j * 4)
+    const trun = box('trun', Buffer.concat([trunHead, dur]))
+    const traf = box('traf', Buffer.concat([box('tfhd', tfhdBody), box('tfdt', tfdtBody), trun]))
+    const moof = box('moof', Buffer.concat([box('mfhd', mfhdBody), traf]))
+    // 头部窗口里只有一个 moof 时，data_offset 也不影响解析（我们只读 tfdt/trun）
+    parts.push(moof, box('mdat', Buffer.alloc(mdatPerFrag, 0)))
+  }
+
+  const buf = Buffer.concat(parts)
+  buf.__seconds = frags * samplesPerFrag * spf / sampleRate
   return buf
 }
 
@@ -225,6 +338,12 @@ const startServer = async () => {
   const m4a60 = makeMp4(60)
   const m4a270 = makeMp4(270)
   const m4aFast = makeMp4(270, { faststart: true })
+  // 伪造只改 mvhd：mdat 与 stts 还是原样，引擎必须按采样表推翻头部
+  const m4aForgeLong = makeMp4(60, { faststart: true, mvhdSeconds: 270 })
+  const m4aForgeShort = makeMp4(270, { faststart: true, mvhdSeconds: 60 })
+  const fmp4Full = makeFmp4(270)
+  const fmp4Short = makeFmp4(60)
+  const fmp4NoSidx = makeFmp4(270, { sidx: false })
   const payloads = {
     '/clip60': { buf: clip60, type: 'audio/mpeg', length: true },
     '/clip60low': { buf: clip60low, type: 'audio/mpeg', length: false },
@@ -235,6 +354,11 @@ const startServer = async () => {
     '/m4a60': { buf: m4a60, type: 'audio/mp4', length: true },
     '/m4a270': { buf: m4a270, type: 'audio/mp4', length: true },
     '/m4afast': { buf: m4aFast, type: 'audio/mp4', length: true },
+    '/m4aforgelong': { buf: m4aForgeLong, type: 'audio/mp4', length: true },
+    '/m4aforgeshort': { buf: m4aForgeShort, type: 'audio/mp4', length: true },
+    '/fmp4full': { buf: fmp4Full, type: 'audio/mp4', length: true },
+    '/fmp4short': { buf: fmp4Short, type: 'audio/mp4', length: true },
+    '/fmp4nosidx': { buf: fmp4NoSidx, type: 'audio/mp4', length: true },
     // chunked 代理的真实形态：既没有 Content-Length，也不按 Range 分段，只能整首吐回来
     '/chunkfull': { buf: full, type: 'audio/mpeg', length: false, range: false },
     '/ogg60': { buf: ogg60, type: 'audio/x-ogg', length: true },
@@ -316,4 +440,4 @@ const startServer = async () => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4 }
+module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4, makeFmp4 }

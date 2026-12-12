@@ -35,10 +35,32 @@ const value = (name) => {
   return i < 0 ? null : (argv[i + 1] || '').split(',').map(s => s.trim()).filter(Boolean)
 }
 
+// 一律用 git 子进程问真相：.git 是空目录、半截 clone、或者目录压根不是仓库，
+// git 都会往上找到外层仓库，光看 .git 存不存在会把这些情况当成「已 clone」。
+const gitOut = (args) => {
+  try {
+    return execFileSync('git', ['-C', SRC].concat(args), { encoding: 'utf8', stdio: 'pipe' }).trim()
+  } catch (e) {
+    return ''
+  }
+}
+const repoState = () => {
+  if (!fs.existsSync(path.join(SRC, '.git'))) return 'missing'
+  const top = gitOut(['rev-parse', '--show-toplevel'])
+  if (!top) return 'broken'
+  const same = path.resolve(top).toLowerCase() === path.resolve(SRC).toLowerCase()
+  return same ? 'ok' : 'broken'
+}
+const upstreamInfo = () => {
+  const sha = gitOut(['rev-parse', '--short=8', 'HEAD'])
+  if (!sha) return '未知'
+  return sha + ' ' + gitOut(['log', '-1', '--format=%s'])
+}
+
 const ensureSource = () => {
-  const hasRepo = () => fs.existsSync(path.join(SRC, '.git'))
+  const state = repoState()
   // 网络抖动不该让整次打包失败：拉不到就用本地副本继续
-  if (!hasRepo()) {
+  if (state === 'missing') {
     fs.mkdirSync(path.dirname(SRC), { recursive: true })
     console.log('clone', REPO)
     try {
@@ -47,6 +69,15 @@ const ensureSource = () => {
       throw new Error('克隆上游仓库失败，无法首次打包: ' + e.message)
     }
     return
+  }
+  if (state === 'broken') {
+    // 以前这里会静默用残留目录：音源清单停在上一次的样子，健康状态也拉不到，
+    // 两个机器打出来的音源数和体积就对不上了。宁可在这里失败。
+    throw new Error(
+      'sources/' + path.basename(SRC) + ' 不是有效的 git 仓库（.git 是空目录或半截 clone）。\n' +
+        '这种状态下既不会重新克隆、也拉不到健康状态，打出来的是本机残留的旧音源。\n' +
+        '删掉这个目录后重跑 node build.js 即可。'
+    )
   }
   if (!flag('update')) return
   console.log('pull', SRC)
@@ -104,13 +135,14 @@ const collect = (health) => {
   return { children, skipped, untested }
 }
 
-const header = (children) => `/*!
+const header = (children, build) => `/*!
  * @name 洛雪聚合音源（多源级联版）
  * @description ${children.length} 个音源并发级联的聚合源
  * @version 1.0.0
  * @author lx-aggregate
  * @homepage https://github.com/YOUR_NAME/lx-aggregate
  */
+/* 构建锚点: upstream=${build.upstream} health=${build.health} sources=${children.length} */
 `
 // 洛雪音源页面的 CSP 是 default-src 'none'，脚本里跑 eval / new Function 会被拦掉，
 // 聚合脚本本身就会静默失效。所以子源一律以「静态函数 + 形参注入 lx」内联，
@@ -136,11 +168,21 @@ const main = async () => {
     .replaceAll('__CHILDREN__', () => '[\n' + children.map(inlineChild).join(',\n') + '\n]')
     .replaceAll('__PLATFORMS__', () => JSON.stringify(PLATFORMS))
 
+  // 构建锚点：上游 commit 和健康状态时间决定了这次打进去哪些音源。
+  // 两台机器数字不一样时，先比这三行（upstream / health / 音源数），别怀疑代码。
+  const build = {
+    upstream: upstreamInfo(),
+    health: flag('all') ? '已跳过(--all)' : (health && health.ok ? health.updatedAt : '未拉取(不做过滤)'),
+  }
+
   fs.mkdirSync(path.dirname(DIST), { recursive: true })
-  fs.writeFileSync(DIST, header(children) + body, 'utf8')
+  fs.writeFileSync(DIST, header(children, build) + body, 'utf8')
 
   const kb = (fs.statSync(DIST).size / 1024).toFixed(0)
   console.log(`打包完成: ${path.relative(ROOT, DIST)}  ${kb} KB  (${children.length} 个音源)`)
+  console.log(`  上游: ${build.upstream}`)
+  console.log(`  健康状态: ${build.health}`)
+  if (!health || !health.ok) console.log('  注意: 健康过滤没生效，本次把上游所有音源都打进去了，音源数会比干净副本多')
   for (const c of children) console.log(`  + ${c.n}  ${(c.c.length / 1024).toFixed(0)} KB`)
   if (skipped.length) {
     console.log(`健康过滤剔除 ${skipped.length} 个（上游状态 ${health.updatedAt}）:`)

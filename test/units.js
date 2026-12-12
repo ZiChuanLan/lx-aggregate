@@ -371,7 +371,7 @@ const run = async () => {
     assert.ok(bad && bad.verdict === 'reject' && /shorter-than-minSeconds\(60s/.test(bad.reason), '非 faststart 的 60 秒 m4a 应量出 60 秒并拒收，实际: ' + JSON.stringify(bad))
     assert.strictEqual(bad.seconds, 60, '时长必须来自 mvhd，不能被 mp3 帧扫描带偏')
     const good = ds.find((x) => x.source === 'bb')
-    assert.ok(good && good.verdict === 'accept' && /mp4-mvhd/.test(good.reason) && good.seconds >= 268, '270 秒 m4a 应按 moov 偏移取尾部量出时长并放行，实际: ' + JSON.stringify(good))
+    assert.ok(good && good.verdict === 'accept' && /mp4-stts/.test(good.reason) && good.seconds >= 268, '270 秒 m4a 应按 moov 偏移取尾部量出时长并放行，实际: ' + JSON.stringify(good))
     cases.push('ok  非 faststart m4a 走 moov（reject 60s / accept ' + good.seconds + 's）')
   }
 
@@ -421,9 +421,66 @@ const run = async () => {
     const url2 = await state2.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
     assert.strictEqual(url2, OK + '/m4afast.mp4')
     const d2 = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
-    assert.ok(d2 && d2.verdict === 'accept' && /mp4-mvhd/.test(d2.reason) && d2.seconds >= 268, 'faststart 的 270 秒 m4a 应放行，实际: ' + JSON.stringify(d2))
+    assert.ok(d2 && d2.verdict === 'accept' && /mp4-stts/.test(d2.reason) && d2.seconds >= 268, 'faststart 的 270 秒 m4a 应放行，实际: ' + JSON.stringify(d2))
     cases.push('ok  270 秒完整 mp3/m4a 仍放行（' + d1.seconds + 's / ' + d2.seconds + 's）')
   }
+  // 27. 伪造 mvhd 变长：60 秒文件把 mvhd 写成 270 秒（mdat 与 stts 还是 60 秒的）。
+  //     mvhd 只是头部印章，采样表才是播放长度 —— 必须按采样表判 60 秒并拒收。
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/m4aforgelong.mp4') }
+    await sleep(30)
+    await assert.rejects(
+      () => state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
+      /shorter-than-minSeconds\(60s/,
+    )
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'reject' && d.seconds === 60, 'mvhd 写 270 的 60 秒文件必须按采样表判 60 秒，实际: ' + JSON.stringify(d))
+    assert.ok(/mvhd 写的是 270s/.test(d.reason), '拒收理由里要写清 mvhd 与采样表打架，实际: ' + d.reason)
+    cases.push('ok  伪造 mvhd 变长的 60 秒 m4a 被采样表推翻（' + d.reason + '）')
+  }
+
+  // 28. 伪造 mvhd 变短：270 秒正片把 mvhd 写成 60 秒。不许因为「mvhd 说 60」就当完整版放行，
+  //     也不能因此判死 —— 按采样表算 270 秒才放行。
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/m4aforgeshort.mp4') }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/m4aforgeshort.mp4')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'accept' && d.seconds >= 268, '270 秒文件不能被伪造的短 mvhd 判成 60 秒，实际: ' + JSON.stringify(d))
+    assert.ok(/mvhd 写的是 60s/.test(d.reason), '理由里要写清 mvhd 撒谎、按采样表算，实际: ' + d.reason)
+    cases.push('ok  伪造 mvhd 变短的 270 秒 m4a 按采样表放行（' + d.seconds + 's）')
+  }
+
+  // 29. fMP4（分片 m4a，moof 在 moov 后、moov 里没采样表）：时长走 sidx / tfdt 时间线。
+  //     这条以前会被判 duration-unverifiable，把正常正片整死。
+  {
+    const bad = loadEngine([stub('aa', music()), stub('bb', music())], P, SEQ)
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/fmp4short.mp4'),
+      bb: () => Promise.resolve(OK + '/fmp4full.mp4'),
+    }
+    await sleep(30)
+    const url = await bad.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/fmp4full.mp4')
+    const ds = globalThis.__lx_agg__.last.decisions || []
+    const d1 = ds.find((x) => x.source === 'aa')
+    assert.ok(d1 && d1.verdict === 'reject' && /shorter-than-minSeconds\(60s/.test(d1.reason), 'fMP4 60 秒应被拒，实际: ' + JSON.stringify(d1))
+    const d2 = ds.find((x) => x.source === 'bb')
+    assert.ok(d2 && d2.verdict === 'accept' && d2.seconds >= 269 && /mp4-sidx/.test(d2.reason), 'fMP4 270 秒应放行，实际: ' + JSON.stringify(d2))
+
+    const noSidx = loadEngine([stub('cc', music())], P)
+    globalThis.__behavior = { cc: () => Promise.resolve(OK + '/fmp4nosidx.mp4') }
+    await sleep(30)
+    const url2 = await noSidx.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url2, OK + '/fmp4nosidx.mp4')
+    const d3 = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'cc')
+    assert.ok(d3 && d3.verdict === 'accept' && d3.seconds >= 269 && /mp4-tfdt/.test(d3.reason), '没有 sidx 的 fMP4 要按末尾 tfdt 算，实际: ' + JSON.stringify(d3))
+    cases.push('ok  fMP4 按 sidx/tfdt 判定（60s 拒 / ' + d2.seconds + 's 与 ' + d3.seconds + 's 放行）')
+  }
+
 
   await srv.close()
   console.log(cases.join('\n'))
