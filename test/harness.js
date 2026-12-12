@@ -354,7 +354,7 @@ const makeFmp4 = (seconds, opts = {}) => {
 //   /m4afast   faststart 的 270 秒 m4a（moov 在前，一个窗口就够）
 //   /chunkfull 270 秒 320k，chunked 且忽略 Range：返回 200 无长度，但拿到的是整个文件
 //   /dead 500，/short 100 字节，/long 5000 字节，/forbidden 403，/nocl chunked，/cfg* 返回 JSON 配置
-const startServer = async () => {
+const startServer = async (extra) => {
   const clip60 = makeMp3(60, { kbps: 320 })
   const clip60low = makeMp3(60, { kbps: 32 })
   const full = makeMp3(270, { kbps: 320 })
@@ -405,6 +405,7 @@ const startServer = async () => {
     '/short': { buf: Buffer.alloc(100), type: 'audio/mpeg', length: true },
     '/long': { buf: Buffer.alloc(5000), type: 'audio/mpeg', length: true },
     '/trial': { buf: Buffer.alloc(1000000), type: 'audio/mpeg', length: true },
+    ...(extra || {}),
   }
   const server = http.createServer((req, res) => {
     const url = req.url
@@ -456,11 +457,9 @@ const startServer = async () => {
       const start = Number(m[1])
       const end = m[2] ? Math.min(Number(m[2]), hit.buf.length - 1) : hit.buf.length - 1
       const part = hit.buf.slice(start, end + 1)
-      res.writeHead(206, {
-        'Content-Type': hit.type,
-        'Content-Length': String(part.length),
-        'Content-Range': 'bytes ' + start + '-' + end + '/' + hit.buf.length,
-      })
+      const headers = { 'Content-Type': hit.type, 'Content-Length': String(part.length) }
+      if (!hit.noRangeTotal) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + (hit.buf.length + (hit.lieTotal || 0))
+      res.writeHead(206, headers)
       res.end(req.method === 'HEAD' ? undefined : part)
       return
     }
@@ -478,7 +477,22 @@ const startServer = async () => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4, makeFmp4 }
+const boxSeq = (buf) => {
+  const out = []
+  let p = 0
+  while (p + 8 <= buf.length) {
+    let size = buf.readUInt32BE(p)
+    let head = 8
+    if (size === 1) { size = buf.readUInt32BE(p + 8) * 4294967296 + buf.readUInt32BE(p + 12); head = 16 }
+    else if (size === 0) size = buf.length - p
+    out.push(buf.toString('latin1', p + 4, p + 8) + '@' + p)
+    if (!(size >= head)) break
+    p += size
+  }
+  return out
+}
+
+module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4, makeFmp4, boxSeq }
 
 
 

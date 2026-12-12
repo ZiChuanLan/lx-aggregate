@@ -1,14 +1,29 @@
 'use strict'
 // 纯离线单元测试：全部走桩子源 + 本地 127.0.0.1 探活端点，CI 直接跑
 const assert = require('assert')
-const { loadEngine, stub, music, startServer, sleep, makeMp3 } = require('./harness')
+const fs = require('fs')
+const { loadEngine, stub, music, startServer, sleep, makeMp3, boxSeq } = require('./harness')
+const fixturePaths = require('./fixtures').ensure()
 
 const P = ['kw']
 const SEQ = { 'concurrency: 12': 'concurrency: 1' }
 const cases = []
 
 const run = async () => {
-  const srv = await startServer()
+  // 真实 ffmpeg 样本：命令行见 test/fixtures.js；拿不到 ffmpeg 就整体 skip，不拿手写样本顶替
+  const fixBuf = (k) => (fixturePaths && fixturePaths[k] ? fs.readFileSync(fixturePaths[k]) : null)
+  const real = {}
+  if (fixturePaths) {
+    real['/real/fmp4-180'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true }
+    real['/real/fmp4-300'] = { buf: fixBuf('fmp4single300'), type: 'audio/mp4', length: true }
+    real['/real/fmp4-dash-180'] = { buf: fixBuf('fmp4dash180'), type: 'audio/mp4', length: true }
+    real['/real/m4a-270'] = { buf: fixBuf('m4a270'), type: 'audio/mp4', length: true }
+    real['/real/m4a-60'] = { buf: fixBuf('m4a60'), type: 'audio/mp4', length: true }
+    // 回归项：total 报大 / 206 没有 Content-Range，都必须判死（只误杀，不假放行）
+    real['/real/fmp4-180-lie'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true, lieTotal: 5000 }
+    real['/real/fmp4-180-nototal'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true, noRangeTotal: true }
+  }
+  const srv = await startServer(real)
   const OK = srv.base
 
   // 1. 失败级联：前一个报错，后一个顶上
@@ -528,6 +543,61 @@ const run = async () => {
     cases.push('ok  mdhd v1（高 32 位非 0）量出 ' + d.seconds + 's')
   }
 
+
+  // 33. 真实 ffmpeg 样本（test/fixtures.js 现场生成，命令原文见那里）：
+  //     ffmpeg -f lavfi -i sine=...duration=180 -c:a aac -b:a 128k
+  //            -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+  //     产出的是 ftyp/moov/moof/mdat/mfra，单 moof，末尾 mfra 67 字节 ——
+  //     mdat 的 end 是 total-67，正是上一版 endsFile 判据漏掉的形态。
+  if (fixturePaths) {
+    for (const [path, want, name] of [
+      ['/real/fmp4-180', 180, 'fmp4-single-180s-128k'],
+      ['/real/fmp4-300', 300, 'fmp4-single-300s-320k'],
+      ['/real/fmp4-dash-180', 180, 'fmp4-dash-180s-128k'],
+      ['/real/m4a-270', 270, 'm4a-nonfaststart-270s'],
+    ]) {
+      const seq = boxSeq(real[path].buf)
+      console.log('    盒序列 ' + name + ': ' + seq.join(' '))
+      assert.ok(seq.some((x) => x.indexOf('ftyp') === 0) && seq.some((x) => x.indexOf('moov') === 0), name + ' 必须是真 mp4')
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+      assert.strictEqual(url, OK + path, name + ' 应放行')
+      const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+      assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - want) <= 2, name + ' 应量出 ' + want + 's，实际: ' + JSON.stringify(d))
+    }
+    // 这两条断言是防「手写样本冒充真实文件」的护栏：默认 fMP4 必须带 mfra，-dash 必须带 sidx
+    assert.ok(boxSeq(real['/real/fmp4-180'].buf).some((x) => x.indexOf('mfra') === 0), '真实 ffmpeg 默认 fMP4 应带 mfra')
+    assert.ok(boxSeq(real['/real/fmp4-dash-180'].buf).some((x) => x.indexOf('sidx') === 0), '-dash 样本应带 sidx')
+    assert.ok(boxSeq(real['/real/m4a-270'].buf).findIndex((x) => x.indexOf('moov') === 0) > 1, '非 faststart m4a 的 moov 应在最后')
+
+    const st = loadEngine([stub('bb', music())], P)
+    globalThis.__behavior = { bb: () => Promise.resolve(OK + '/real/m4a-60') }
+    await sleep(30)
+    await assert.rejects(
+      () => st.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
+      /shorter-than-minSeconds\(60s/,
+      'faststart 的 60 秒 m4a 必须拒收',
+    )
+    cases.push('ok  真实 ffmpeg 样本：fMP4 180/300、dash 180、m4a 270 放行，m4a 60 拒收')
+  } else {
+    console.log('skip 真实 ffmpeg 样本（找不到 ffmpeg，装好后重跑）')
+  }
+
+  // 34. 长度撒谎的回归：total 报大 5000 字节、206 只有 Content-Length 没有 Content-Range，
+  //     都不能被「末尾只差一点点」的 mfra 容忍度糊过去，两种都只许误杀。
+  if (fixturePaths) {
+    for (const path of ['/real/fmp4-180-lie', '/real/fmp4-180-nototal']) {
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      let out = ''
+      try { out = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out = 'reject:' + e.message }
+      assert.ok(/duration-unverifiable/.test(out), path + ' 应安全拒绝，实际: ' + out)
+    }
+    cases.push('ok  total 谎报 / 无 Content-Range 仍安全拒绝')
+  }
 
 
   await srv.close()

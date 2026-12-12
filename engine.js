@@ -450,7 +450,9 @@
               // 全量累计：条目数是容器自己给的，不能截断成前 4096 条 ——
               // 5000 条的 270 秒样本只算前 4096 条会变成 221 秒，前段被抓成试听。
               var n = u32be(b, f4 + 4)
-              if (!(n > 0) || f4 + 8 + n * 8 > Math.min(to4, b.length)) { info.sttsCut = true; return }
+              // entry_count 为 0 是空表（empty_moov 的分片文件就是这样），不是截断
+              if (n === 0) return
+              if (f4 + 8 + n * 8 > Math.min(to4, b.length)) { info.sttsCut = true; return }
               var sum = 0
               var cnt = 0
               for (var i = 0; i < n; i++) {
@@ -616,6 +618,9 @@
     return kbps >= 8 && kbps <= 12000
   }
 
+  // 末尾允许出现的索引/填充盒上限：mfra(67B)、mfro(16B)，再留点余量
+  var TRAILING_BOX_MAX = 1024
+
   // m4a/mp4：faststart 把 moov 放在前面，256KB 窗口就够；非 faststart 的 moov 在文件末尾，
   // 窗口里只有 ftyp+mdat，这时返回 needTail 并带上 moov 的偏移，由 probeUrl 再 Range 取尾部。
   // fMP4（moof 在前）没有采样表，时长走 sidx / mehd / tfdt 时间线。
@@ -651,7 +656,14 @@
         var m = readMoof(b, p + x.head, Math.min(x.end, b.length), moov ? moov.trexDur : 0)
         if (m.dur > 0) { fragDur += m.dur; fragCount++; lastFragDur = m.dur; if (m.tfdt >= 0) lastTfdt = m.tfdt }
       }
-      if (x.trunc) { nextAt = x.end; if (total > 0 && x.end === total) endsFile = true; break }
+      if (x.trunc) {
+        nextAt = x.end
+        // 文件末尾常挂着索引盒：ffmpeg 默认 fMP4 结尾的 mfra 是 67 字节，mfro 16 字节。
+        // 所以不能要求「盒子的 end 正好等于 total」，只要求剩下的这点尾巴装不下一个真正的分片：
+        // 判早只会让时长偏短（误杀），不会把中间的分片当整首（假放行）。
+        if (total > 0 && x.end <= total && total - x.end <= TRAILING_BOX_MAX) endsFile = true
+        break
+      }
       p = x.end
     }
     if (!moov) {
@@ -670,6 +682,7 @@
     }
     // 2) 普通 m4a：采样表时长 + 字节交叉校验
     // 采样表没读全（声明的条目还没落进盒子）时不能拿半截和当总时长
+    if (total > 0 && p <= total && total - p <= TRAILING_BOX_MAX) endsFile = true
     if (moov.sttsCut) return null
     var d = moovDuration(moov)
     var trackBytes = 0
