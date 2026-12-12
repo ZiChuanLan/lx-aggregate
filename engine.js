@@ -450,7 +450,7 @@
               // 全量累计：条目数是容器自己给的，不能截断成前 4096 条 ——
               // 5000 条的 270 秒样本只算前 4096 条会变成 221 秒，前段被抓成试听。
               var n = u32be(b, f4 + 4)
-              // entry_count 为 0 是空表：分片文件合法，普通 m4a 就是坏文件 —— 先记下来，由 readMp4 决定
+              // entry_count 为 0 是空表：分片文件合法，普通 m4a 就是坏文件 —— 先记下来，由 mp4Chase 决定
               if (n === 0) { info.sttsEmpty = true; return }
               if (f4 + 8 + n * 8 > Math.min(to4, b.length)) { info.sttsCut = true; return }
               var sum = 0
@@ -619,150 +619,162 @@
     return kbps >= 8 && kbps <= 12000
   }
 
-  // 内容盒之后允许出现的只读尾盒：索引（mfra/mfro）与填充（free/skip/wide）
-  var TRAILING_OK = { mfra: 1, mfro: 1, free: 1, skip: 1, wide: 1 }
+  // ---- mp4：链表式追盒子，只在盒子边界上读 ----------------------------------
+  // 头窗口只看得到前 256KB，剩下的盒子必须继续追。追法只有一种：从「当前已知盒子的 end」
+  // 开始 Range 读一段，再按 size 接着往里走。绝不从任意偏移解析盒子 —— 起点落在 mdat
+  // 中间时读到的 size 是音频数据。每次 Range 都要校验 Content-Range 起点等于请求起点。
+  var MP4_MAX_RANGE = 8               // 整个 mp4 探测最多 8 次 Range（含最初的 256KB 头窗口）
+  var MP4_HOP = 512 * 1024            // 续读窗口：一次盖住多个分片，8 次能追约 4MB
+  var MP4_BOX_MAX = 2 * 1024 * 1024   // moov/sidx/moof 要整体读进来，超限就当不可信
 
-  // m4a/mp4：faststart 把 moov 放在前面，256KB 窗口就够；非 faststart 的 moov 在文件末尾，
-  // 窗口里只有 ftyp+mdat，这时返回 needTail 并带上 moov 的偏移，由 probeUrl 再 Range 取尾部。
-  // fMP4（moof 在前）没有采样表，时长走 sidx / mehd / tfdt 时间线。
-  // 认得出是 mp4 就绝不再回退到 mp3 帧扫描 —— mdat 里的随机字节会被当成帧头，60 秒能量成两倍。
-  var readMp4 = function (b, total, whole) {
-    var head0 = BOX_AT(b, 0)
-    if (!head0) return null
-    if (head0.type !== 'moov' && !(byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)) return null
-    var moovAt = -1
+  // lx 的响应体可能是 Buffer 也可能是 latin1 字节串，切片要两边都认
+  var sliceBytes = function (b, from, to) {
+    return typeof b === 'string' ? b.slice(from, to) : b.subarray(from, to)
+  }
+
+  var isMp4Head = function (b) {
+    return !!(b && b.length >= 8 && byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70)
+  }
+
+  // 取 [start, end]：要求 206，且 Content-Range 的起点就是 start
+  var rangeGet = function (url, start, end) {
+    return new Promise(function (resolve) {
+      var settled = false
+      var done = function (v) { if (!settled) { settled = true; resolve(v) } }
+      var timer = setTimeout(function () { done(null) }, CONFIG.verifyTimeout)
+      try {
+        lxRequest(url, {
+          method: 'get',
+          headers: { Range: 'bytes=' + start + '-' + end },
+          timeout: CONFIG.verifyTimeout,
+        }, function (err, resp) {
+          if (settled) return
+          clearTimeout(timer)
+          if (err || !resp || resp.statusCode !== 206) return done(null)
+          var headers = resp.headers || {}
+          var cr = /^bytes\s+(\d+)-(\d+)\//.exec(String(headers['content-range'] || ''))
+          if (!cr || numOr(cr[1], -1) !== start) return done(null)
+          var body = asBytes(resp.raw) || asBytes(resp.body)
+          if (!body) return done(null)
+          done({ body: body })
+        })
+      } catch (e) {
+        clearTimeout(timer)
+        done(null)
+      }
+    })
+  }
+
+  // 从头 offset 0 按盒子链走到 EOF；返回 { seconds, how } 或 { reason }。
+  // 走到 EOF 才下结论，所以「最后一个 moof 就是末片」是走出来的，不是猜的。
+  var mp4Chase = function (url, head, total, whole) {
+    var budget = whole ? 0 : MP4_MAX_RANGE - 1
+    var buf = head
+    var bufStart = 0
+    var pos = 0
     var moov = null
     var sidxSec = 0
-    var mdatBytes = 0
-    var fragDur = 0
-    var fragCount = 0
-    var lastTfdt = -1
-    var lastFragDur = 0
-    var nextAt = 0
-    var endsFile = false
-    var trailAt = 0
-    var p = 0
-    while (p + 8 <= b.length) {
-      var x = BOX_AT(b, p)
-      if (!x) break
-      if (x.type === 'moov') {
-        moovAt = p
-        if (x.trunc) break
-        moov = readMoov(b, p + x.head, x.end)
-      } else if (x.type === 'sidx') {
-        var s = readSidx(b, p + x.head, x.end)
-        if (s > sidxSec) sidxSec = s
-      } else if (x.type === 'mdat') {
-        mdatBytes += x.end - p - x.head
-      } else if (x.type === 'moof') {
-        var m = readMoof(b, p + x.head, Math.min(x.end, b.length), moov ? moov.trexDur : 0)
-        if (m.dur > 0) { fragDur += m.dur; fragCount++; lastFragDur = m.dur; if (m.tfdt >= 0) lastTfdt = m.tfdt }
-      }
-      if (x.trunc) {
-        nextAt = x.end
-        if (total > 0 && x.end === total) endsFile = true
-        // 内容盒后面可能还挂着只读尾盒（mfra 67B、mfro 16B，或者几 KB 的 free）。
-        // 到底是不是文件末尾，要按盒子类型走一遍才算，不能拿字节数拍脑袋。
-        // 尾巴装得下就取回来走一遍（readTrail），装不下说明后面还有分片，走原来的末片逻辑。
-        else if (total > 0 && x.end < total && (x.type === 'mdat' || x.type === 'moof') && total - x.end <= TAIL_BYTES) trailAt = x.end
-        break
-      }
-      p = x.end
-    }
-    if (!moov) {
-      // moov 在窗口后面：给出它的偏移（截断那个盒子的 end 就是下一个盒子的起点），
-      // 让 probeUrl 取尾部（非 faststart 的常见形态）
-      return { needTail: 'moov', moovAt: moovAt >= 0 ? moovAt : nextAt }
-    }
-    // 整个文件多大：有 Content-Range/Content-Length 就用它，否则用窗口里看到的 mdat
-    var fileBytes = total > 0 ? total : mdatBytes
-    // 1) sidx / mehd：分片索引或头部声明的总时长
-    if (sidxSec > 0 && bytesPlausible(fileBytes, sidxSec)) return { seconds: Math.round(sidxSec), how: 'mp4-sidx(' + Math.round(sidxSec) + 's)' }
-    if (moov.mehdSec > 0) {
-      // mehd 的 fragment_duration 用的是 mvhd 的 movie timescale
-      var mehdSec = moov.mehdTs > 0 ? moov.mehdSec / moov.mehdTs : moov.mehdSec
-      if (mehdSec > 0 && bytesPlausible(fileBytes, mehdSec)) return { seconds: Math.round(mehdSec), how: 'mp4-mehd(' + Math.round(mehdSec) + 's)' }
-    }
-    // 2) 普通 m4a：采样表时长 + 字节交叉校验
-    // 采样表没读全（声明的条目还没落进盒子）时不能拿半截和当总时长
-    if (moov.sttsCut) return null
-    // 空 stts 只有「真分片文件」才合法：必须有 mvex，而且文件里真的找到了 moof。
-    // 否则普通 m4a 把 stts 清零、mdhd 写成 270 就能骗过时长判定（复验里的假放行变体）。
-    if (moov.emptyStts && !(moov.fragmented && fragCount > 0)) return null
-    var d = moovDuration(moov)
-    var trackBytes = 0
-    for (var i = 0; i < moov.tracks.length; i++) trackBytes += moov.tracks[i].audioBytes || 0
-    if (d) {
-      if (bytesPlausible(trackBytes || fileBytes, d.seconds)) return d
-      return null
-    }
-    // 3) fMP4：moov 里没有采样表，时长只能从分片时间线来
-    if (!moov.fragmented && !fragCount) return null
-    var ts = 0
-    for (var j = 0; j < moov.tracks.length; j++) {
-      if (moov.tracks[j].mediaTs > 0 && (!moov.tracks[j].handler || moov.tracks[j].handler === 'soun')) { ts = moov.tracks[j].mediaTs; break }
-    }
-    if (!whole) {
-      if (!(ts > 0) || !fragCount) return null
-      // 文件正好到这段内容盒结束：窗口里最后一个 moof 就是末片
-      if (endsFile && lastTfdt >= 0) {
-        var tailSec = (lastTfdt + lastFragDur) / ts
-        if (tailSec > 0 && bytesPlausible(fileBytes, tailSec)) return { seconds: Math.round(tailSec), how: 'mp4-tfdt(' + Math.round(tailSec) + 's)' }
-        return null
-      }
-      // 尾巴不大：取回来按盒子类型走一遍，确认后面只剩索引/填充盒
-      if (trailAt > 0) {
-        return { needTail: 'trail', from: trailAt, mediaTs: ts, trexDur: moov.trexDur, fragCount: fragCount, lastTfdt: lastTfdt, lastFragDur: lastFragDur }
-      }
-      if (!(total > b.length)) return null
-      return { needTail: 'frag', mediaTs: ts, trexDur: moov.trexDur }
-    }
-    var sec = lastTfdt >= 0 ? (lastTfdt + lastFragDur) / ts : fragDur / ts
-    if (sec > 0 && bytesPlausible(fileBytes, sec)) return { seconds: Math.round(sec), how: 'mp4-tfdt(' + Math.round(sec) + 's)' }
-    return null
-  }
-
-  // 从内容盒结束处开始，按盒子类型走到文件末尾：
-  //   全是 mfra/mfro/free/skip/wide 且正好走到 total → 说明内容就在前面结束，末片时长可用；
-  //   尾巴里还有 moof（多分片文件的正常形态）→ 用尾巴里最后一个 moof 的 tfdt + 时长；
-  //   碰到认不出的盒子、或者没走到 total → 不下结论（宁可误杀）。
-  var readTrail = function (b, total, from, info) {
-    var ts = info.mediaTs
-    if (!(ts > 0)) return 0
-    var p = 0
     var lastMoof = null
-    var clean = true
-    while (p + 8 <= b.length) {
-      var x = BOX_AT(b, p)
-      if (!x || x.trunc) { clean = false; break }
-      if (x.type === 'moof') {
-        var m = readMoof(b, p + x.head, Math.min(x.end, b.length), info.trexDur)
-        if (m.dur > 0 && m.tfdt >= 0 && (!lastMoof || m.tfdt >= lastMoof.tfdt)) lastMoof = m
-      } else if (!TRAILING_OK[x.type]) {
-        clean = false
-        break
-      }
-      p = x.end
-    }
-    var sec = 0
-    if (lastMoof) sec = (lastMoof.tfdt + lastMoof.dur) / ts
-    else if (clean && from + p === total && info.fragCount > 0 && info.lastTfdt >= 0) sec = (info.lastTfdt + info.lastFragDur) / ts
-    return sec > 0 ? Math.round(sec) : 0
-  }
+    var fragCount = 0
+    var lastContent = ''
+    var boxes = 0
+    if (whole) total = head.length
 
-  // 尾部片段里的最后一个 moof：tfdt + 这一片的时长 = 总时长（分片是连续的）
-  var fragTailSeconds = function (b, ts, trexDur) {
-    if (!(ts > 0)) return 0
-    var last = null
-    for (var i = 4; i + 8 <= b.length; i++) {
-      if (byteAt(b, i) !== 0x6d || byteAt(b, i + 1) !== 0x6f || byteAt(b, i + 2) !== 0x6f || byteAt(b, i + 3) !== 0x66) continue
-      var x = BOX_AT(b, i - 4)
-      if (!x || x.type !== 'moof') continue
-      var m = readMoof(b, i - 4 + x.head, Math.min(x.end, b.length), trexDur)
-      if (m.tfdt >= 0 && m.dur > 0 && (!last || m.tfdt >= last.tfdt)) last = m
+    var take = function (start, need) {
+      if (start < 0 || !(need > 0)) return Promise.resolve(null)
+      if (start + need <= bufStart + buf.length) return Promise.resolve(sliceBytes(buf, start - bufStart, start - bufStart + need))
+      if (budget <= 0) return Promise.resolve(null)
+      budget--
+      var end = Math.min(start + Math.max(need, MP4_HOP) - 1, total - 1)
+      return rangeGet(url, start, end).then(function (r) {
+        if (!r || r.body.length < need) return null
+        buf = r.body
+        bufStart = start
+        return sliceBytes(buf, 0, need)
+      })
     }
-    if (!last) return 0
-    return Math.round((last.tfdt + last.dur) / ts)
+
+    return new Promise(function (resolve) {
+      var settled = false
+      var fail = function (why) { if (!settled) { settled = true; resolve({ reason: 'duration-unverifiable(' + why + ')' }) } }
+      var ok = function (v) { if (!settled) { settled = true; resolve(v) } }
+      if (!(total > 0)) return fail('no-total')
+
+      var mark = function (type) { if (type === 'mdat' || type === 'moof') lastContent = type }
+
+      var done = function () {
+        // 只有走到 EOF 才下结论：这时「最后一个内容盒」是真的是最后一个
+        if (!(lastContent === 'mdat' || lastContent === 'moof')) return fail('no-content-box')
+        if (sidxSec > 0 && bytesPlausible(total, sidxSec)) return ok({ seconds: Math.round(sidxSec), how: 'mp4-sidx(' + Math.round(sidxSec) + 's)' })
+        if (!moov) return fail('no-moov')
+        if (moov.mehdSec > 0) {
+          var mehdSec = moov.mehdTs > 0 ? moov.mehdSec / moov.mehdTs : moov.mehdSec
+          if (mehdSec > 0 && bytesPlausible(total, mehdSec)) return ok({ seconds: Math.round(mehdSec), how: 'mp4-mehd(' + Math.round(mehdSec) + 's)' })
+        }
+        if (moov.sttsCut) return fail('stts-partial')
+        if (moov.emptyStts && !(moov.fragmented && fragCount > 0)) return fail('empty-stts')
+        var d = moovDuration(moov)
+        if (d) {
+          var tb = 0
+          for (var i = 0; i < moov.tracks.length; i++) tb += moov.tracks[i].audioBytes || 0
+          if (!bytesPlausible(tb || total, d.seconds)) return fail('bytes-mismatch')
+          return ok(d)
+        }
+        var ts = 0
+        for (var j = 0; j < moov.tracks.length; j++) {
+          if (moov.tracks[j].mediaTs > 0 && (moov.tracks[j].handler === 'soun' || !moov.tracks[j].handler)) { ts = moov.tracks[j].mediaTs; break }
+        }
+        if (moov.fragmented && fragCount > 0 && lastMoof && ts > 0) {
+          var sec = (lastMoof.tfdt + lastMoof.dur) / ts
+          if (sec > 0 && bytesPlausible(total, sec)) return ok({ seconds: Math.round(sec), how: 'mp4-tfdt(' + Math.round(sec) + 's)' })
+        }
+        return fail('no-duration')
+      }
+
+      var step = function () {
+        if (settled) return
+        if (pos === total) return done()
+        if (pos > total) return fail('box-past-eof')
+        if (++boxes > 512) return fail('too-many-boxes')
+        take(pos, 8).then(function (h) {
+          if (settled) return
+          if (!h) return fail('header-unreadable')
+          var size = u32be(h, 0)
+          var hd = 8
+          var two = size === 1
+          ;(two ? take(pos, 16) : Promise.resolve(h)).then(function (h2) {
+            if (settled) return
+            if (!h2) return fail('largesize-unreadable')
+            if (two) { size = u32be(h2, 8) * 4294967296 + u32be(h2, 12); hd = 16 }
+            else if (size === 0) size = total - pos
+            if (!(size >= hd) || pos + size > total) return fail('bad-box')
+            var type = fourcc(h2, 4)
+            var advance = function () { mark(type); pos += size; step() }
+            if (type !== 'moov' && type !== 'moof' && type !== 'sidx') return advance()
+            if (size > MP4_BOX_MAX) return fail('box-too-big')
+            take(pos, size).then(function (b) {
+              if (settled) return
+              if (!b) return fail(type + '-unreadable')
+              if (type === 'moov') moov = readMoov(b, hd, size)
+              else if (type === 'sidx') {
+                var s2 = readSidx(b, hd, size)
+                if (s2 > sidxSec) sidxSec = s2
+                // sidx 本身就是整份分片索引，读到就不必再把剩下的盒子走完
+                if (s2 > 0 && bytesPlausible(total, s2)) return ok({ seconds: Math.round(s2), how: 'mp4-sidx(' + Math.round(s2) + 's)' })
+              } else {
+                var m = readMoof(b, hd, size, moov ? moov.trexDur : 0)
+                if (m.dur > 0) {
+                  fragCount++
+                  if (m.tfdt >= 0 && (!lastMoof || m.tfdt >= lastMoof.tfdt)) lastMoof = { tfdt: m.tfdt, dur: m.dur }
+                }
+              }
+              advance()
+            })
+          })
+        })
+      }
+      step()
+    })
   }
 
   var readOgg = function (b, total, whole) {
@@ -802,8 +814,8 @@
     if (!b || b.length < 16) return null
     if (byteAt(b, 0) === 0x66 && byteAt(b, 1) === 0x4c && byteAt(b, 2) === 0x61 && byteAt(b, 3) === 0x43) return readFlac(b)
     if (byteAt(b, 0) === 0x4f && byteAt(b, 1) === 0x67 && byteAt(b, 2) === 0x67 && byteAt(b, 3) === 0x53) return readOgg(b, total, whole)
-    // ftyp 开头就是 mp4 家族（m4a）：只走 mp4 解析，找得到 moov 就量，找不到再由 probeUrl 取尾部
-    if (byteAt(b, 4) === 0x66 && byteAt(b, 5) === 0x74 && byteAt(b, 6) === 0x79 && byteAt(b, 7) === 0x70) return readMp4(b, total, whole)
+    // mp4 家族交给 probeUrl 里的 mp4Chase（要按盒子链继续 Range，不能只看窗口）
+    if (isMp4Head(b)) return null
     return readMp3(b, total, whole)
   }
 
@@ -854,6 +866,10 @@
             return
           }
           if (code < 200 || code >= 300) return finish({ ok: false, reason: 'http ' + code })
+          // 请求的是 bytes=0-，206 的 Content-Range 起点就必须是 0。
+          // 起点不对说明手上这份不是从头开始的字节，任何格式都不能解析（mdat 中间的量出来是垃圾）。
+          var crHead = /^bytes\s+(\d+)-/.exec(String(headers['content-range'] || ''))
+          if (code === 206 && (!crHead || numOr(crHead[1], -1) !== 0)) return finish({ ok: false, reason: 'duration-unverifiable(content-range-start)' })
           var total = 0
           var m = /\/(\d+)\s*$/.exec(String(headers['content-range'] || ''))
           if (m) total = numOr(m[1], 0)
@@ -864,37 +880,22 @@
           var body = asBytes(resp.raw) || asBytes(resp.body)
           if (!body) return finish({ ok: false, reason: 'binary-unsupported' })
           // 200 = 服务端忽略了 Range，拿到的就是整个文件（chunked 代理没有 Content-Length 正是这种）；
-          // 206 = 只有请求的那段窗口。两者「手上这份是不是整首」完全不同，混在一起要么误杀要么误放。
+          // 206 = 只有请求的那段窗口。
           var whole = code === 200 || body.length < HEAD_BYTES
-          var audio = readAudio(body, total, whole)
-          // 窗口里量不出来时分两条尾巴：
-          //   moov —— 非 faststart 的 m4a，moov 在文件末尾，按 atom 头算出的偏移去取；
-          //   frag —— fMP4，moov 里没有采样表，要读最后一片的 tfdt 才知道总时长。
-          if (audio && audio.needTail) {
-            if (whole || !(total > body.length)) return finish({ ok: false, reason: 'duration-unverifiable(' + audio.needTail + '-beyond-window)' })
-            var tailAt = audio.needTail === 'trail' ? audio.from
-              : audio.needTail === 'moov' && audio.moovAt > body.length && audio.moovAt < total
-              ? audio.moovAt
-              : Math.max(0, total - TAIL_BYTES)
-            probeTail(url, tailAt).then(function (tail) {
-              var got = null
-              if (audio.needTail === 'moov') {
-                got = tail ? readMp4(tail, total, false) : null
-                if (got && got.needTail) got = null
-              } else if (audio.needTail === 'trail') {
-                var trailSec = tail ? readTrail(tail, total, audio.from, audio) : 0
-                if (trailSec > 0 && bytesPlausible(total, trailSec)) got = { seconds: trailSec, how: 'mp4-tail(' + trailSec + 's)' }
-              } else {
-                var sec = tail ? fragTailSeconds(tail, audio.mediaTs, audio.trexDur) : 0
-                if (sec > 0) got = { seconds: sec, how: 'mp4-tfdt(' + sec + 's)' }
-              }
-              var v = decide(got, total, meta)
-              v.seconds = got ? got.seconds : 0
-              v.bytes = total
-              finish(v)
+          // mp4 家族要按盒子链继续追，而且 206 的起点必须是 0，否则手上这份字节不是从头开始的
+          if (isMp4Head(body)) {
+            mp4Chase(url, body, total, whole).catch(function (e) {
+              return { reason: 'duration-unverifiable(chase-error:' + ((e && e.message) || e) + ')' }
+            }).then(function (r) {
+              if (!r || !(r.seconds > 0)) return finish({ ok: false, reason: (r && r.reason) || 'duration-unverifiable' })
+              var mv = decide(r, total, meta)
+              mv.seconds = r.seconds
+              mv.bytes = total || body.length
+              finish(mv)
             })
             return
           }
+          var audio = readAudio(body, total, whole)
           var verdict = decide(audio, total, meta)
           verdict.seconds = audio ? audio.seconds : 0
           verdict.bytes = total || body.length
@@ -903,32 +904,6 @@
       } catch (e) {
         clearTimeout(timer)
         finish({ ok: false, reason: 'probe-error: ' + ((e && e.message) || e) })
-      }
-    })
-  }
-
-  // 非 faststart 的 m4a 把 moov 放在文件末尾。按顶层 atom 算出的 moov 偏移再取一段就够，
-  // 不必从头重拉。只认 206：服务端忽略 Range 回 200 说明它不按段给，这段字节不可信，判死更安全。
-  var TAIL_BYTES = 512 * 1024
-  var probeTail = function (url, start) {
-    return new Promise(function (resolve) {
-      var settled = false
-      var finish = function (v) { if (!settled) { settled = true; resolve(v) } }
-      var timer = setTimeout(function () { finish(null) }, CONFIG.verifyTimeout)
-      try {
-        lxRequest(url, {
-          method: 'get',
-          headers: { Range: 'bytes=' + start + '-' },
-          timeout: CONFIG.verifyTimeout,
-        }, function (err, resp) {
-          if (settled) return
-          clearTimeout(timer)
-          if (err || !resp || resp.statusCode !== 206) return finish(null)
-          finish(asBytes(resp.raw) || asBytes(resp.body))
-        })
-      } catch (e) {
-        clearTimeout(timer)
-        finish(null)
       }
     })
   }
@@ -1067,3 +1042,4 @@
     return race(list, { action: action, source: source, info: info, meta: songMeta(info) })
   })
 })()
+

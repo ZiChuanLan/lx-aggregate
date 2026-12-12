@@ -117,11 +117,22 @@ var CONFIG = {
 
 更要紧的是：这三项都能被**远端配置**改。构建时注入的 `remoteConfig` 指向的 `/config.json` 可以下发 `verify` / `minSeconds` / `minBytes`，参数链接（`?minSeconds=30`）也是同一类入口。也就是说判据本身暴露在一个可被篡改的配置面上 —— 配置服务走 HTTPS、写入侧用 `ADMIN_TOKEN` 拦住，别把配置页裸露在公网；换了配置源之后，先在 `__lx_agg__.last` 里确认判定理由还在。
 
-### 已知边界（目前不修）
+### mp4 的时长是怎么量的（以及量不出来的时候）
 
-- **mvhd 和 stts 一起伪造能骗过**。判据只挡「单张表撒谎」：平台转码不会产出两张都错的文件，只有故意构造才行。真遇到源站会字节截断或伪造双表再说。
-- **fMP4 末片落在尾部窗口外**（默认 512KB，且要把 `moof` 完整包住）时只能判 `duration-unverifiable`，不会拿第一片的时长冒充整首；`sidx` 的 reference 超过 8192 条时不再累加索引，改走末尾 `tfdt`，取不到同样判死。这两种都只误杀、不假放行。
-- **m4a 的时长只有一条确认链**：`stts` 优先，没有就用 `mdhd`；两者都没有就判 `duration-unverifiable`，不单凭 `mvhd` 放行。采样表声明的条目没读全时直接判 `duration-unverifiable`，不拿半截和当总长。
+mp4 家族不猜尾巴，沿盒子链表走：从 offset 0 起按每个盒子的 `size` 逐个跳过；要读后面的盒子时，
+从「上一个已知盒子的 end」发起 Range，并要求响应 `Content-Range` 的起点**正好等于**请求起点
+（服务器从中段回 body 一律不采信）。`mdat` 只读 8/16 字节的盒子头、内容整段跳过，所以塞在
+mdat 里的伪 moof 永远不会被当成时长依据。
+
+一次探测最多 **8 次 Range**（含第一次 256KB 头窗口），后续每次最多续读 512KB，也就是最多覆盖
+约 4MB：够走完 ffmpeg 默认的单 moof 文件（2–3 次），也够走完 36/60/100 个分片的 180s 样片
+（约 1.9MB，4 次）。超限就判 `duration-unverifiable`。
+
+- **多分片文件超过约 4MB 会判 `duration-unverifiable`**：这是 8 次上限的直接代价，只误杀不假放行；
+  要放宽就调 `MP4_MAX_RANGE` / `MP4_HOP`。
+- `sidx` 是整份分片索引，读到就直接用（不再走完后面的盒子）；reference 超过 8192 条不再累加。
+- `mvhd` 与 `stts` 同时伪造仍可骗过（只挡单表伪造；平台转码不会产出双表都错的文件）。
+- mp3 / flac / ogg 不走盒子链，仍是「窗口 + 整首字节折算」；算不出时长照旧 `duration-unverifiable`。
 
 ## 构建
 

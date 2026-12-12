@@ -29,6 +29,12 @@ const JOBS = [
       '-movflags', 'frag_keyframe+empty_moov+default_base_moof'],
   },
   {
+    key: 'fmp4single60',
+    file: 'fmp4-single-60s-128k.mp4',
+    args: ['-f', 'lavfi', '-i', sine(60), '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof'],
+  },
+  {
     key: 'fmp4single300',
     file: 'fmp4-single-300s-320k.mp4',
     args: ['-f', 'lavfi', '-i', sine(300), '-c:a', 'aac', '-b:a', '320k',
@@ -39,6 +45,24 @@ const JOBS = [
     file: 'fmp4-dash-180s-128k.mp4',
     args: ['-f', 'lavfi', '-i', sine(180), '-c:a', 'aac', '-b:a', '128k',
       '-movflags', 'frag_keyframe+empty_moov+default_base_moof+dash'],
+  },
+  {
+    key: 'mfrag36',
+    file: 'fmp4-frag36-180s-128k.mp4',
+    args: ['-f', 'lavfi', '-i', sine(180), '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '5000000'],
+  },
+  {
+    key: 'mfrag60',
+    file: 'fmp4-frag60-180s-128k.mp4',
+    args: ['-f', 'lavfi', '-i', sine(180), '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '3000000'],
+  },
+  {
+    key: 'mfrag100',
+    file: 'fmp4-frag100-180s-128k.mp4',
+    args: ['-f', 'lavfi', '-i', sine(180), '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1800000'],
   },
   {
     key: 'm4a270',

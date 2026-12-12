@@ -24,6 +24,8 @@ const run = async () => {
   add('/real/fmp4-dash-180', 'fmp4dash180')
   add('/real/m4a-270', 'm4a270')
   add('/real/m4a-60', 'm4a60')
+  const real60 = add('/real/fmp4-60', 'fmp4single60')
+  for (const k of ['mfrag36', 'mfrag60', 'mfrag100']) add('/real/' + k, k)
   // 回归项：total 报大 / 206 没有 Content-Range，都必须判死（只误杀，不假放行）
   add('/real/fmp4-180-lie', 'fmp4single180', { lieTotal: 5000 })
   add('/real/fmp4-180-nototal', 'fmp4single180', { noRangeTotal: true })
@@ -67,6 +69,51 @@ const run = async () => {
     variants['/real/trail-2mfra'] = Buffer.concat([orig, mkBox('mfra', orig.length - mfraAtOrig)])
   }
   for (const k of Object.keys(variants)) real[k] = { buf: variants[k], type: 'audio/mp4', length: true }
+  // 攻击样本：往 mdat 里塞一个「tfdt=0、声称 270 秒」的伪 moof，并让服务器从任意中段回 body。
+  // 盒子链按 mdat 的 size 整段跳过，伪 moof 永远不该被解析到。
+  const attack = {}
+  const mkBox2 = (t, body) => {
+    const b = Buffer.alloc(8 + body.length)
+    b.writeUInt32BE(8 + body.length, 0)
+    b.write(t, 4, 'latin1')
+    body.copy(b, 8)
+    return b
+  }
+  const fakeMoof = (durSec) => {
+    const tfhd = Buffer.alloc(12)
+    tfhd.writeUInt32BE(0x020008, 0)
+    tfhd.writeUInt32BE(1, 4)
+    tfhd.writeUInt32BE(1024, 8)
+    const tfdt = Buffer.alloc(8)
+    const trun = Buffer.alloc(12)
+    trun.writeUInt32BE(0x000100, 0)
+    trun.writeUInt32BE(1, 4)
+    trun.writeUInt32BE(durSec * 44100, 8)
+    const traf = mkBox2('traf', Buffer.concat([mkBox2('tfhd', tfhd), mkBox2('tfdt', tfdt), mkBox2('trun', trun)]))
+    return mkBox2('moof', Buffer.concat([mkBox2('mfhd', Buffer.alloc(8)), traf]))
+  }
+  if (real180) {
+    const b = Buffer.from(real180)
+    const mdatAt = b.indexOf('mdat') - 4
+    const fake = fakeMoof(270)
+    fake.copy(b, mdatAt + 8 + 100000) // mdat 内部，长度不变
+    attack['/real/fake-moof-180'] = { buf: b, type: 'audio/mp4', length: true }
+    // 把 mdat 的 size 改成提前结束，后面接上伪 moof —— 链必须走不下去
+    const c = Buffer.from(real180)
+    const mdatAt2 = c.indexOf('mdat') - 4
+    c.writeUInt32BE(348282 - mdatAt2, mdatAt2)
+    attack['/real/mdat-cut'] = { buf: c, type: 'audio/mp4', length: true }
+    // 服务器无视请求起点，从 348282 处回 body（Content-Range 如实写起点）
+    attack['/real/from-mid'] = { buf: real180, type: 'audio/mp4', length: true, bodyFrom: 348282 }
+  }
+  if (real60) {
+    // 同一个伪 moof 塞进 60 秒单 moof fMP4 的 mdat 里：必须仍判 60 并被 minSeconds 拒收
+    const b = Buffer.from(real60)
+    const mdatAt = b.indexOf('mdat') - 4
+    fakeMoof(270).copy(b, mdatAt + 8 + 50000)
+    attack['/real/fake-moof-60'] = { buf: b, type: 'audio/mp4', length: true }
+  }
+  for (const k of Object.keys(attack)) real[k] = attack[k]
   const srv = await startServer(real)
   const OK = srv.base
 
@@ -679,6 +726,87 @@ const run = async () => {
     cases.push('ok  单 moof + free 2KB / mfra 8KB / 两个 mfra 都放行')
   }
 
+
+  // 37. 攻击样本：mdat 内部的伪 moof 不能被当成时长依据；服务器从任意中段回 body 要判死；
+  //     mdat size 提前结束时链走不完，也只许 unverifiable。
+  if (real['/real/fake-moof-180']) {
+    const cases2 = [
+      ['/real/fake-moof-180', 180, 'mdat 里塞了声称 270 秒的伪 moof'],
+      ['/real/mdat-cut', 0, 'mdat size 提前结束'],
+      ['/real/from-mid', 0, '服务器从中段回 body'],
+    ]
+    for (const [path, want, name] of cases2.filter((c) => real[c[0]])) {
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      let out = ''
+      let sec = 0
+      try { out = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out = 'reject:' + e.message }
+      const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+      sec = (d && d.seconds) || 0
+      if (want > 0) {
+        assert.ok(/^http/.test(out) && Math.abs(sec - want) <= 2, name + ' 应量出 ' + want + 's，实际: ' + JSON.stringify(d))
+      } else {
+        assert.ok(!/^http/.test(out) && /duration-unverifiable/.test(out), name + ' 应判死，实际: ' + JSON.stringify(d))
+      }
+    }
+    if (real['/real/fake-moof-60']) {
+      const st6 = loadEngine([stub('cc', music())], P)
+      globalThis.__behavior = { cc: () => Promise.resolve(OK + '/real/fake-moof-60') }
+      await sleep(30)
+      let out6 = ''
+      try { out6 = await st6.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out6 = 'reject:' + e.message }
+      assert.ok(/shorter-than-minSeconds\(60s/.test(out6), '60s 文件里的伪 270s moof 必须仍判 60 并拒收，实际: ' + out6)
+    }
+    cases.push('ok  伪 moof 在 mdat 内被跳过（180s 判 180、60s 判 60 拒收）；中段 body 与 mdat 早停都判死')
+  }
+
+  // 38. 多分片：36/60/100 个 moof 的真实 ffmpeg 文件，都靠「走到 EOF 时最后一个 moof」定时长。
+  //     请求次数由字节数决定（512KB 一跳），不是分片数，所以 1.9MB 的文件 4 跳就够。
+  {
+    let n = 0
+    for (const k of ['mfrag36', 'mfrag60', 'mfrag100']) {
+      const path = '/real/' + k
+      if (!real[path]) continue
+      const seq = boxSeq(real[path].buf)
+      const moofs = seq.filter((x) => x.indexOf('moof') === 0).length
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+      assert.strictEqual(url, OK + path, k + ' 应放行')
+      const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+      assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - 180) <= 2, k + '（' + moofs + ' moof）应量出 180s，实际: ' + JSON.stringify(d))
+      n++
+    }
+    if (n) cases.push('ok  多分片 36/60/100 moof 都量出 180s（' + n + ' 个真实样本）')
+  }
+
+  // 37. 攻击样本：mdat 内部的伪 moof 不能被当成时长依据；服务器从任意中段回 body 要判死；
+  //     mdat size 提前结束时链走不完，也只许 unverifiable。
+  if (real['/real/fake-moof-180']) {
+    const cases2 = [
+      ['/real/fake-moof-180', 180, 'mdat 里塞了声称 270 秒的伪 moof'],
+      ['/real/mdat-cut', 0, 'mdat size 提前结束'],
+      ['/real/from-mid', 0, '服务器从中段回 body'],
+    ]
+    for (const [path, want, name] of cases2) {
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      let out = ''
+      let sec = 0
+      try { out = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out = 'reject:' + e.message }
+      const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+      sec = (d && d.seconds) || 0
+      if (want > 0) {
+        assert.ok(/^http/.test(out) && Math.abs(sec - want) <= 2, name + ' 应量出 ' + want + 's，实际: ' + JSON.stringify(d))
+      } else {
+        assert.ok(!/^http/.test(out) && /duration-unverifiable/.test(out), name + ' 应判死，实际: ' + JSON.stringify(d))
+      }
+    }
+    cases.push('ok  伪 moof 在 mdat 内被跳过（180s 仍判 180）；中段 body 与 mdat 早停都判死')
+  }
 
   await srv.close()
   console.log(cases.join('\n'))

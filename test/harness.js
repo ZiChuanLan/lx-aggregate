@@ -277,7 +277,7 @@ const makeFmp4 = (seconds, opts = {}) => {
   const samplesPerFrag = opts.singleMoof ? Math.round(seconds * sampleRate / spf) : Math.round(fragSec * sampleRate / spf)
   const mdatPerFrag = opts.singleMoof
     ? Math.round(seconds * (opts.kbps || 320) * 1000 / 8)
-    : Math.round(fragSec * 320000 / 8)
+    : Math.round(fragSec * (opts.kbps || 320) * 1000 / 8)
 
   const mvhdBody = Buffer.alloc(100)
   mvhdBody.writeUInt32BE(1000, 12)
@@ -368,9 +368,9 @@ const startServer = async (extra) => {
   // 伪造只改 mvhd：mdat 与 stts 还是原样，引擎必须按采样表推翻头部
   const m4aForgeLong = makeMp4(60, { faststart: true, mvhdSeconds: 270 })
   const m4aForgeShort = makeMp4(270, { faststart: true, mvhdSeconds: 60 })
-  const fmp4Full = makeFmp4(270)
+  const fmp4Full = makeFmp4(270, { kbps: 64 })
   const fmp4Short = makeFmp4(60)
-  const fmp4NoSidx = makeFmp4(270, { sidx: false })
+  const fmp4NoSidx = makeFmp4(270, { sidx: false, kbps: 64 })
   // ffmpeg 默认 -movflags frag_keyframe+empty_moov+default_base_moof：整首一个 moof、无 sidx
   const fmp4Single180 = makeFmp4(180, { singleMoof: true, kbps: 128 })
   const fmp4Single300 = makeFmp4(300, { singleMoof: true, kbps: 320 })
@@ -454,8 +454,11 @@ const startServer = async (extra) => {
     // range:false 的端点故意忽略 Range（chunked 代理的真实行为）。
     const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''))
     if (m && hit.range !== false) {
-      const start = Number(m[1])
-      const end = m[2] ? Math.min(Number(m[2]), hit.buf.length - 1) : hit.buf.length - 1
+      // bodyFrom：故意无视请求起点，从中段回一段（Content-Range 如实写起点），
+      // 用来验证引擎会不会因为「body 不是从头开始的」而判死
+      const start = typeof hit.bodyFrom === 'number' ? hit.bodyFrom : Number(m[1])
+      const want = Number(m[1]) === 0 && typeof hit.bodyFrom !== 'number' ? 0 : start
+      const end = m[2] && typeof hit.bodyFrom !== 'number' ? Math.min(Number(m[2]), hit.buf.length - 1) : hit.buf.length - 1
       const part = hit.buf.slice(start, end + 1)
       const headers = { 'Content-Type': hit.type, 'Content-Length': String(part.length) }
       if (!hit.noRangeTotal) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + (hit.buf.length + (hit.lieTotal || 0))
