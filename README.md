@@ -117,6 +117,12 @@ var CONFIG = {
 
 更要紧的是：这三项都能被**远端配置**改。构建时注入的 `remoteConfig` 指向的 `/config.json` 可以下发 `verify` / `minSeconds` / `minBytes`，参数链接（`?minSeconds=30`）也是同一类入口。也就是说判据本身暴露在一个可被篡改的配置面上 —— 配置服务走 HTTPS、写入侧用 `ADMIN_TOKEN` 拦住，别把配置页裸露在公网；换了配置源之后，先在 `__lx_agg__.last` 里确认判定理由还在。
 
+### 已知边界（目前不修）
+
+- **mvhd 和 stts 一起伪造能骗过**。判据只挡「单张表撒谎」：平台转码不会产出两张都错的文件，只有故意构造才行。真遇到源站会字节截断或伪造双表再说。
+- **fMP4 末片落在尾部窗口外**（默认 512KB，且要把 `moof` 完整包住）时只能判 `duration-unverifiable`，不会拿第一片的时长冒充整首；`sidx` 的 reference 超过 8192 条时不再累加索引，改走末尾 `tfdt`，取不到同样判死。这两种都只误杀、不假放行。
+- **m4a 的时长只有一条确认链**：`stts` 优先，没有就用 `mdhd`；两者都没有就判 `duration-unverifiable`，不单凭 `mvhd` 放行。采样表声明的条目没读全时直接判 `duration-unverifiable`，不拿半截和当总长。
+
 ## 构建
 
 ```bash

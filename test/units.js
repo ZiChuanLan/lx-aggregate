@@ -480,6 +480,54 @@ const run = async () => {
     assert.ok(d3 && d3.verdict === 'accept' && d3.seconds >= 269 && /mp4-tfdt/.test(d3.reason), '没有 sidx 的 fMP4 要按末尾 tfdt 算，实际: ' + JSON.stringify(d3))
     cases.push('ok  fMP4 按 sidx/tfdt 判定（60s 拒 / ' + d2.seconds + 's 与 ' + d3.seconds + 's 放行）')
   }
+  // 30. ffmpeg 默认 frag_keyframe+empty_moov+default_base_moof：整首只有一个 moof、没有 sidx，
+  //     末片就在窗口里（mdat 一直延伸到文件末尾）。这种必须能量出时长，不能因为「尾部找不到 moof」判死。
+  {
+    for (const [path, want] of [['/fmp4single180.mp4', 180], ['/fmp4single300.mp4', 300]]) {
+      const state = loadEngine([stub('aa', music())], P)
+      globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+      await sleep(30)
+      const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+      assert.strictEqual(url, OK + path, path + ' 应放行')
+      const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+      assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - want) <= 2, path + ' 应量出 ' + want + 's，实际: ' + JSON.stringify(d))
+      assert.ok(/mp4-tfdt/.test(d.reason), path + ' 应走 tfdt，实际: ' + d.reason)
+    }
+    cases.push('ok  单 moof 的 fMP4 量出 180s / 300s')
+  }
+
+  // 31. stts 条目多到 5000 条：必须全量累计（以前只算前 4096 条，270 秒会变成 221 秒）；
+  //     声明 5000 条却只写下一部分的样本要判 unverifiable，不许拿半截和当总时长。
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/stts5000.mp4') }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/stts5000.mp4')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - 270) <= 2, '5000 条 stts 的 270 秒样本应放行，实际: ' + JSON.stringify(d))
+
+    const cut = loadEngine([stub('bb', music())], P)
+    globalThis.__behavior = { bb: () => Promise.resolve(OK + '/sttscut.mp4') }
+    await sleep(30)
+    let out = ''
+    try { out = await cut.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out = 'reject:' + e.message }
+    assert.ok(/duration-unverifiable/.test(out), '只读到部分 stts 应判 unverifiable，实际: ' + out)
+    cases.push('ok  stts 5000 条全量累计（' + d.seconds + 's）；半截样本判 unverifiable')
+  }
+
+  // 32. mdhd version 1：creation/modification 是 8 字节且高 32 位非 0，套 v0 偏移会读到时间戳。
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/m4av1.mp4') }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/m4av1.mp4')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - 270) <= 2, 'mdhd v1 的 270 秒样本应放行，实际: ' + JSON.stringify(d))
+    cases.push('ok  mdhd v1（高 32 位非 0）量出 ' + d.seconds + 's')
+  }
+
 
 
   await srv.close()

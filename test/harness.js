@@ -198,20 +198,43 @@ const makeMp4 = (seconds, opts = {}) => {
   mvhdBody.writeUInt32BE(Math.round(mvhdSec * 1000), 16) // 头部时长（可伪造）
   const mvhd = box('mvhd', mvhdBody)
 
-  const mdhdBody = Buffer.alloc(24)
-  mdhdBody.writeUInt32BE(0, 0)
-  mdhdBody.writeUInt32BE(sampleRate, 12) // media timescale
-  mdhdBody.writeUInt32BE(Math.round(realSec * sampleRate), 16) // 采样表推得出来，这个不伪造
+  // mdhd 用哪个版本：#v1 的 creation/modification 各 8 字节，偏移和 v0 完全不同，
+  // 测试里让高 32 位非 0，套错偏移就会读到时间戳
+  let mdhdBody
+  if (opts.mdhdV1) {
+    mdhdBody = Buffer.alloc(32)
+    mdhdBody.writeUInt32BE(0x01000000, 0) // version 1（版本号在高 8 位）
+    mdhdBody.writeUInt32BE(0x12345678, 4) // creation 高 32 位
+    mdhdBody.writeUInt32BE(0x9abcdef0, 8)
+    mdhdBody.writeUInt32BE(0x0000000a, 12) // modification 高 32 位：也是非 0，套 v0 偏移会读成 timescale
+    mdhdBody.writeUInt32BE(0, 16)
+    mdhdBody.writeUInt32BE(sampleRate, 20) // media timescale
+    const dur = Math.round(realSec * sampleRate)
+    mdhdBody.writeUInt32BE(0, 24) // duration 高 32 位
+    mdhdBody.writeUInt32BE(dur, 28)
+  } else {
+    mdhdBody = Buffer.alloc(24)
+    mdhdBody.writeUInt32BE(0, 0)
+    mdhdBody.writeUInt32BE(sampleRate, 12) // media timescale
+    mdhdBody.writeUInt32BE(Math.round(realSec * sampleRate), 16) // 采样表推得出来，这个不伪造
+  }
   const mdhd = box('mdhd', mdhdBody)
 
   const hdlrBody = Buffer.alloc(24)
   hdlrBody.write('soun', 8, 'latin1')
   const hdlr = box('hdlr', hdlrBody)
 
-  const sttsBody = Buffer.alloc(16)
-  sttsBody.writeUInt32BE(1, 4) // entry_count
-  sttsBody.writeUInt32BE(samples, 8) // count
-  sttsBody.writeUInt32BE(spf, 12) // delta
+  const sttsEntries = Math.max(1, opts.sttsEntries || 1)
+  const written = opts.sttsCut ? Math.min(50, sttsEntries) : sttsEntries
+  const sttsBody = Buffer.alloc(8 + written * 8)
+  sttsBody.writeUInt32BE(sttsEntries, 4) // entry_count（sttsCut 时比实际写下的多）
+  const perEntry = Math.floor(samples / sttsEntries)
+  for (let i = 0; i < written; i++) {
+    const last = i === sttsEntries - 1
+    const n = last ? samples - perEntry * (sttsEntries - 1) : perEntry
+    sttsBody.writeUInt32BE(n, 8 + i * 8)
+    sttsBody.writeUInt32BE(spf, 12 + i * 8)
+  }
   const stts = box('stts', sttsBody)
 
   const stszBody = Buffer.alloc(12)
@@ -250,9 +273,11 @@ const makeFmp4 = (seconds, opts = {}) => {
   const sampleRate = 44100
   const spf = 1024
   const fragSec = opts.fragSec || 2
-  const frags = Math.max(1, Math.round(seconds / fragSec))
-  const samplesPerFrag = Math.round(fragSec * sampleRate / spf)
-  const mdatPerFrag = Math.round(fragSec * 320000 / 8)
+  const frags = opts.singleMoof ? 1 : Math.max(1, Math.round(seconds / fragSec))
+  const samplesPerFrag = opts.singleMoof ? Math.round(seconds * sampleRate / spf) : Math.round(fragSec * sampleRate / spf)
+  const mdatPerFrag = opts.singleMoof
+    ? Math.round(seconds * (opts.kbps || 320) * 1000 / 8)
+    : Math.round(fragSec * 320000 / 8)
 
   const mvhdBody = Buffer.alloc(100)
   mvhdBody.writeUInt32BE(1000, 12)
@@ -271,7 +296,7 @@ const makeFmp4 = (seconds, opts = {}) => {
 
   const ftyp = box('ftyp', Buffer.from('iso5iso5', 'latin1'))
   const parts = [ftyp]
-  if (opts.sidx !== false) {
+  if (!opts.singleMoof && opts.sidx !== false) {
     const entries = []
     for (let i = 0; i < frags; i++) {
       const e = Buffer.alloc(12)
@@ -294,16 +319,18 @@ const makeFmp4 = (seconds, opts = {}) => {
   for (let i = 0; i < frags; i++) {
     const mfhdBody = Buffer.alloc(8)
     mfhdBody.writeUInt32BE(i + 1, 4) // sequence_number
-    const tfhdBody = Buffer.alloc(8)
-    tfhdBody.writeUInt32BE(0x020000, 0) // default-base-is-moof，不带默认时长
+    const tfhdBody = Buffer.alloc(opts.singleMoof ? 12 : 8)
+    // default-base-is-moof；单 moof 的样本不带逐样本时长，改由 tfhd 的 default_sample_duration 给
+    tfhdBody.writeUInt32BE(opts.singleMoof ? 0x020008 : 0x020000, 0)
     tfhdBody.writeUInt32BE(1, 4) // track_ID
+    if (opts.singleMoof) tfhdBody.writeUInt32BE(spf, 8) // default_sample_duration
     const tfdtBody = Buffer.alloc(8)
     tfdtBody.writeUInt32BE(samplesPerFrag * spf * i, 4) // baseMediaDecodeTime
     const trunHead = Buffer.alloc(12)
-    trunHead.writeUInt32BE(0x000101, 0) // data-offset + per-sample duration
+    trunHead.writeUInt32BE(opts.singleMoof ? 0x000001 : 0x000101, 0) // data-offset（+ 逐样本时长）
     trunHead.writeUInt32BE(samplesPerFrag, 4) // sample_count
-    const dur = Buffer.alloc(4 * samplesPerFrag)
-    for (let j = 0; j < samplesPerFrag; j++) dur.writeUInt32BE(spf, j * 4)
+    const dur = Buffer.alloc(opts.singleMoof ? 0 : 4 * samplesPerFrag)
+    for (let j = 0; j < dur.length / 4; j++) dur.writeUInt32BE(spf, j * 4)
     const trun = box('trun', Buffer.concat([trunHead, dur]))
     const traf = box('traf', Buffer.concat([box('tfhd', tfhdBody), box('tfdt', tfdtBody), trun]))
     const moof = box('moof', Buffer.concat([box('mfhd', mfhdBody), traf]))
@@ -344,6 +371,12 @@ const startServer = async () => {
   const fmp4Full = makeFmp4(270)
   const fmp4Short = makeFmp4(60)
   const fmp4NoSidx = makeFmp4(270, { sidx: false })
+  // ffmpeg 默认 -movflags frag_keyframe+empty_moov+default_base_moof：整首一个 moof、无 sidx
+  const fmp4Single180 = makeFmp4(180, { singleMoof: true, kbps: 128 })
+  const fmp4Single300 = makeFmp4(300, { singleMoof: true, kbps: 320 })
+  const stts5000 = makeMp4(270, { faststart: true, sttsEntries: 5000 })
+  const sttsCut = makeMp4(270, { faststart: true, sttsEntries: 5000, sttsCut: true })
+  const m4aV1 = makeMp4(270, { faststart: true, mdhdV1: true })
   const payloads = {
     '/clip60': { buf: clip60, type: 'audio/mpeg', length: true },
     '/clip60low': { buf: clip60low, type: 'audio/mpeg', length: false },
@@ -359,6 +392,11 @@ const startServer = async () => {
     '/fmp4full': { buf: fmp4Full, type: 'audio/mp4', length: true },
     '/fmp4short': { buf: fmp4Short, type: 'audio/mp4', length: true },
     '/fmp4nosidx': { buf: fmp4NoSidx, type: 'audio/mp4', length: true },
+    '/fmp4single180': { buf: fmp4Single180, type: 'audio/mp4', length: true },
+    '/fmp4single300': { buf: fmp4Single300, type: 'audio/mp4', length: true },
+    '/stts5000': { buf: stts5000, type: 'audio/mp4', length: true },
+    '/sttscut': { buf: sttsCut, type: 'audio/mp4', length: true },
+    '/m4av1': { buf: m4aV1, type: 'audio/mp4', length: true },
     // chunked 代理的真实形态：既没有 Content-Length，也不按 Range 分段，只能整首吐回来
     '/chunkfull': { buf: full, type: 'audio/mpeg', length: false, range: false },
     '/ogg60': { buf: ogg60, type: 'audio/x-ogg', length: true },
@@ -441,3 +479,6 @@ const startServer = async () => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg, makeMp4, makeFmp4 }
+
+
+
