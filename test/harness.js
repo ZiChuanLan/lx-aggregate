@@ -34,7 +34,9 @@ const makeLx = () => {
           const raw = Buffer.concat(chunks)
           let parsed = raw.toString()
           try { parsed = JSON.parse(parsed) } catch (_) {}
-          cb(null, { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers, bytes: raw.length, raw: raw.toString(), body: parsed }, parsed)
+          // 与真实 lx 一致：raw 是字节串（latin1），不是按 UTF-8 解码过的文本。
+          // 引擎的 Range 探测要靠它还原 mp3/flac 的帧头，这里退回 utf8 就没法测了。
+          cb(null, { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers, bytes: raw.length, raw: raw.toString('latin1'), body: parsed }, parsed)
         })
       })
       req.on('timeout', () => req.destroy(new Error('timeout')))
@@ -94,8 +96,107 @@ const stub = (name, sources) => ({
 
 const music = (qualitys, quality) => ({ kw: { type: 'music', actions: ['musicUrl'], qualitys: qualitys || [quality || '320k'] } })
 
-// 本地探活端点：/dead 500，/short 100 字节，/long 5000 字节，/cfg* 返回 JSON 配置
+// 生成一段真正合法的 MPEG1 Layer III CBR 音频（帧头/帧长都对，内容是静音）。
+// 试听判定的全部依据都是「从音频本身量出来的时长」，桩数据必须是能算出时长的真音频，
+// 拿一串零字节糊弄就变成了在测解析器对垃圾的容错，测不出真问题。
+const makeMp3 = (seconds, opts = {}) => {
+  const kbps = opts.kbps || 320
+  const brIndex = { 32: 1, 40: 2, 48: 3, 56: 4, 64: 5, 80: 6, 96: 7, 112: 8, 128: 9, 160: 10, 192: 11, 224: 12, 256: 13, 320: 14 }[kbps]
+  if (!brIndex) throw new Error('不支持的测试码率: ' + kbps)
+  const sampleRate = 44100
+  const spf = 1152
+  const frameLen = Math.floor(144000 * kbps / sampleRate) // padding=0，帧长整数
+  const frames = Math.round(seconds * sampleRate / spf)
+  const frame = Buffer.alloc(frameLen, 0)
+  frame[0] = 0xff
+  frame[1] = 0xfb // MPEG1 / Layer III / 无 CRC
+  frame[2] = (brIndex << 4) | 0x00 // 码率索引 + 44.1k + padding 0
+  frame[3] = 0x00 // 立体声
+  const parts = []
+  let tag = Buffer.alloc(0)
+  if (opts.tlen) {
+    // ID3v2.3 + TLEN：很多源返回的正片就带这个，能直接读出整首时长
+    const payload = Buffer.concat([Buffer.from([0]), Buffer.from(String(Math.round(seconds * 1000))), Buffer.from([0])])
+    const frameBody = Buffer.concat([Buffer.from('TLEN'), Buffer.from([0, 0, 0, payload.length, 0, 0]), payload])
+    const size = frameBody.length
+    tag = Buffer.concat([
+      Buffer.from('ID3'), Buffer.from([3, 0, 0]),
+      Buffer.from([(size >> 21) & 0x7f, (size >> 14) & 0x7f, (size >> 7) & 0x7f, size & 0x7f]),
+      frameBody,
+    ])
+    parts.push(tag)
+  }
+  for (let i = 0; i < frames; i++) parts.push(frame)
+  const buf = Buffer.concat(parts)
+  buf.__seconds = frames * spf / sampleRate
+  return buf
+}
+
+// 生成一段结构合法的 Ogg Vorbis（页头/granule/采样率都对，CRC 不校验）。
+// 真实环境里 tx 的部分后端就是给 audio/x-ogg，走的就是这条解析路径。
+const makeOgg = (seconds, sampleRate = 44100) => {
+  const idPacket = Buffer.concat([
+    Buffer.from([0x01]), Buffer.from('vorbis', 'latin1'),
+    Buffer.from([0, 0, 0, 0]), // version
+    Buffer.from([2]), // channels
+    Buffer.from([0, 0, 0, 0]), // sampleRate 占位，下面写
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // bitrates + blocksize + framing 占位
+  ])
+  idPacket.writeUInt32LE(sampleRate, 12)
+  idPacket[idPacket.length - 1] = 0x01 // framing bit
+  const pages = []
+  const pageCount = 200
+  const totalSamples = Math.round(seconds * sampleRate)
+  const perPage = Math.round(totalSamples / pageCount)
+  const body = Buffer.alloc(1024, 0)
+  body.write('vorbis', 0, 'latin1')
+  for (let p = 0; p < pageCount; p++) {
+    const payload = p === 0 ? idPacket : body
+    const header = Buffer.alloc(28)
+    header.write('OggS', 0, 'latin1')
+    header[4] = 0
+    header[5] = 0
+    // granule 是 64 位小端
+    header.writeUInt32LE((perPage * (p + 1)) % 0x100000000, 6)
+    header.writeUInt32LE(Math.floor((perPage * (p + 1)) / 0x100000000), 10)
+    header.writeUInt32LE(0x1234, 14)
+    header.writeUInt32LE(p, 18)
+    header.writeUInt32LE(0, 22)
+    header[26] = 1
+    header[27] = Math.min(255, payload.length)
+    pages.push(header, payload)
+  }
+  const buf = Buffer.concat(pages)
+  buf.__seconds = seconds
+  return buf
+}
+
+// 本地探活端点：
+//   /clip60    合法完整的 60 秒 320k 文件（带 Content-Length）—— 试听片段的真实形态
+//   /clip60low 合法完整的 60 秒 32k 文件，chunked 无 Content-Length（240KB，一个窗口装得下）
+//   /full      正片 270 秒 320k
+//   /fulltlen  live chunked 无 Content-Length，但带 ID3 TLEN 标签
+//   /dead 500，/short 100 字节，/long 5000 字节，/forbidden 403，/nocl chunked，/cfg* 返回 JSON 配置
 const startServer = async () => {
+  const clip60 = makeMp3(60, { kbps: 320 })
+  const clip60low = makeMp3(60, { kbps: 32 })
+  const full = makeMp3(270, { kbps: 320 })
+  const fullTlen = makeMp3(270, { kbps: 320, tlen: true })
+  const ogg60 = makeOgg(60)
+  const oggFull = makeOgg(270)
+  const payloads = {
+    '/clip60': { buf: clip60, type: 'audio/mpeg', length: true },
+    '/clip60low': { buf: clip60low, type: 'audio/mpeg', length: false },
+    '/big': { buf: full, type: 'audio/mpeg', length: true },
+    '/full': { buf: full, type: 'audio/mpeg', length: true },
+    '/fulltlen': { buf: fullTlen, type: 'audio/mpeg', length: false },
+    '/ogg60': { buf: ogg60, type: 'audio/x-ogg', length: true },
+    '/oggfull': { buf: oggFull, type: 'audio/x-ogg', length: true },
+    '/nocl': { buf: Buffer.alloc(1200000), type: 'audio/mpeg', length: false },
+    '/short': { buf: Buffer.alloc(100), type: 'audio/mpeg', length: true },
+    '/long': { buf: Buffer.alloc(5000), type: 'audio/mpeg', length: true },
+    '/trial': { buf: Buffer.alloc(1000000), type: 'audio/mpeg', length: true },
+  }
   const server = http.createServer((req, res) => {
     const url = req.url
     const json = (obj) => {
@@ -109,6 +210,11 @@ const startServer = async () => {
     if (url.indexOf('/cfg-') === 0) return json({})
     if (url.indexOf('/dead') === 0) {
       res.writeHead(500, { 'Content-Length': '0' })
+      res.end()
+      return
+    }
+    if (url.indexOf('/forbidden') === 0) {
+      res.writeHead(403, { 'Content-Length': '0' })
       res.end()
       return
     }
@@ -128,12 +234,28 @@ const startServer = async () => {
       res.end()
       return
     }
-    const len = url.indexOf('/short') === 0 ? 100
-      : url.indexOf('/trial') === 0 ? 1000000   // ≈25s@320k，试听片段
-        : url.indexOf('/big') === 0 ? 4000000     // ≈100s@320k，正片
-          : url.indexOf('/long') === 0 ? 5000 : 0
-    res.writeHead(200, { 'Content-Length': String(len) })
-    res.end()
+    // 没登记的路径当「正常能播的源」：给一首完整的 270 秒正片。
+    // 按前缀匹配（长度优先），这样 /clip60low 不会被 /clip60 抢走，/short.mp3 也能命中 /short
+    const keys = Object.keys(payloads).sort((a, b) => b.length - a.length)
+    const hitKey = keys.find((k) => url.indexOf(k) === 0)
+    const hit = hitKey ? payloads[hitKey] : { buf: full, type: 'audio/mpeg', length: true }
+    // 支持 Range：引擎只取前 256KB，测试里也别把 10MB 全传一遍
+    const m = /^bytes=0-(\d+)$/.exec(String(req.headers.range || ''))
+    if (m) {
+      const end = Math.min(Number(m[1]), hit.buf.length - 1)
+      const part = hit.buf.slice(0, end + 1)
+      res.writeHead(206, {
+        'Content-Type': hit.type,
+        'Content-Length': String(part.length),
+        'Content-Range': 'bytes 0-' + end + '/' + hit.buf.length,
+      })
+      res.end(req.method === 'HEAD' ? undefined : part)
+      return
+    }
+    const headers = { 'Content-Type': hit.type, 'Accept-Ranges': 'bytes' }
+    if (hit.length) headers['Content-Length'] = String(hit.buf.length)
+    res.writeHead(200, headers)
+    res.end(req.method === 'HEAD' ? undefined : hit.buf)
   })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   return {
@@ -144,4 +266,4 @@ const startServer = async () => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep }
+module.exports = { ROOT, makeLx, loadEngine, stub, music, startServer, sleep, makeMp3, makeOgg }

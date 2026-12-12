@@ -24,7 +24,7 @@ https://gh-proxy.org/raw.githubusercontent.com/ZiChuanLan/lx-aggregate/build/lx-
 
 单个源的问题是它只有一个后端，挂了就是挂了。这里一个平台同时挂多个源上去跑：
 
-同平台开 12 个并发窗口，谁先返回有效地址就用谁，其余直接丢掉（不等它们，不影响播放）。某个源报错或超时就顺延下一个，直到队列跑完。拿到地址后先发一次 HEAD 探活，5xx、连不上、超时的死链不采纳，接着试下一个。
+同平台开 12 个并发窗口，谁先拿到**能验证时长**的地址就用谁，其余直接丢掉（不等它们，不影响播放）。某个源报错或超时就顺延下一个，直到队列跑完。拿到地址后先按 `Range` 取前 256KB，从音频本身量出真实时长；连不上、5xx、超时的死链不采纳，接着试下一个。
 
 几个防呆的地方：
 
@@ -32,6 +32,8 @@ https://gh-proxy.org/raw.githubusercontent.com/ZiChuanLan/lx-aggregate/build/lx-
 - 声明支持当前音质的源排前面。
 - 同一个源在同一个平台连续失败 2 次，进 5 分钟冷却，排到队尾。上游大面积挂掉的时候，靠这个不用每次都等满超时。
 - 排序和禁用可以由配置服务下发，改完不用重新导入脚本。
+- 试听判定在最前面：`musicInfo` 里带 `freeTrialInfo` / `fee&payed` / `pay_play` / `pay_type` 的，官方 `interval` 和实测时长一比对就知道是不是片段；判断依据写进 `__lx_agg__.last.decisions`，每条都带一句理由。
+- 算不出时长一律当失败。没有任何「拿不到长度就放行」的分支，只有显式把 `verify` 关掉才会不验证。
 
 ## 配置服务
 
@@ -86,8 +88,8 @@ lx.example.com {
 var CONFIG = {
   concurrency: 12,      // 同平台并发窗口数；上游限流严重就调小
   timeout: 5000,        // 单个子源超时 ms（洛雪自身是 20s）
-  verify: true,         // 直链探活。关掉省 0.2~1s，但可能拿到死链
-  verifyTimeout: 2500,
+  verify: true,         // 直链校验。关掉省 0.2~1s，但可能拿到死链或者 60 秒试听
+  verifyTimeout: 6000,  // 单个候选校验上限 ms：要 Range 取 256KB 再解析，比纯 HEAD 宽一点
   failCooldown: 300000, // 熔断冷却 5 分钟
   initWait: 3000,       // 等子源 init 的上限，到点带着已就绪的源先跑
   disable: [],          // 例如 ['fish', 'sixyin']
@@ -95,12 +97,15 @@ var CONFIG = {
   remoteConfig: '',     // 配置服务构建产物时注入；留空只用内置值
   configTimeout: 1200,  // 拉远端配置的上限，超时就用上面的值
   minBytes: 0,          // 直链小于这么多字节就当提示音丢掉，0 关闭
-  minSeconds: 90,       // 估算时长小于这么多秒就当试听片段丢掉，0 关闭
-  bitrateByQuality: { '128k': 128000, '320k': 320000, flac: 900000, flac24bit: 1200000 },
+  minSeconds: 90,       // 实测时长小于这么多秒就当试听片段丢掉，0 关闭
 }
 ```
 
-`minSeconds` 是拿 `bitrateByQuality` 里的平均码率折算成字节数再和 `Content-Length` 比的，估得不准，所以宁可放过也不误杀。默认 90 秒不是随便定的：试听片段一般 30~60 秒，正片基本都过 120 秒，切在中间最省事。
+`minSeconds` 比的是**实测时长**：拿到地址后按 `Range` 取前 256KB，按字节特征认出容器（mp3 帧头 / ID3 TLEN / FLAC STREAMINFO / mp4 mvhd / ogg granule），再乘上整首字节数得出总时长。默认 90 秒不是随便定的：试听片段一般 30~60 秒，正片基本都过 120 秒，切在中间最省事。
+
+以前是按「`Content-Length` ÷ 假设码率」估时长，实测下来两头都会错，所以换掉了：同一个地址 `Content-Type` 可能是 `audio/mpeg` 而字节其实是 FLAC；要 128k 的源经常给 320k，要 320k 的源可能塞给你 FLAC。字节数除以猜出来的码率，既会放过比假设码率更高的短片段（60 秒 320k 文件 2.4MB，比 128k 请求的 1.44MB 阈值还大），也会把低音质的正片误杀。
+
+算不出时长的（二进制被上游洗过、容器不认识、跳转目标打不开）一律判失败换源，没有任何「拿不到就放过」的兜底；唯一例外是显式把 `verify` 关掉。
 
 ## 构建
 
@@ -158,7 +163,7 @@ npm run test:live # 真打上游 API，上游不稳时会失败
 
 上游普遍拉胯时首次请求可能要几秒，得把候选跑完才有结果。后续请求靠熔断绕开刚失败的源，会快不少。
 
-探活用的是 HEAD，有些 CDN 不支持 HEAD，这种情况按「放行」处理，不做二次判断。
+校验发的是带 `Range` 的 GET（只要前 256KB），不是 HEAD：HEAD 在不少 CDN 上被拒绝或者不给长度，而时长必须从字节里读。同样因为要读字节，`Content-Type` 一概不信——实测过 `audio/mpeg` 里装 FLAC、`audio/x-ogg` 里装 FLAC 的情况。
 
 引擎是在本地 Node 桩里验证的，Electron 渲染进程里没实测过。
 

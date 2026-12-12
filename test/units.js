@@ -1,9 +1,10 @@
 'use strict'
 // 纯离线单元测试：全部走桩子源 + 本地 127.0.0.1 探活端点，CI 直接跑
 const assert = require('assert')
-const { loadEngine, stub, music, startServer, sleep } = require('./harness')
+const { loadEngine, stub, music, startServer, sleep, makeMp3 } = require('./harness')
 
 const P = ['kw']
+const SEQ = { 'concurrency: 12': 'concurrency: 1' }
 const cases = []
 
 const run = async () => {
@@ -61,7 +62,9 @@ const run = async () => {
       ee: () => { order.push('ee'); return Promise.resolve(OK + '/ee.mp3') },
       ff: () => { order.push('ff'); return Promise.resolve(OK + '/ff.mp3') },
     }
-    const state = loadEngine(children, P)
+    // 并发窗口调成 1：音质优先级只决定「谁先发车」，窗口大于 1 时谁先回来是纯竞速，
+    // 断言成落地的 URL 会变成看运气的测试
+    const state = loadEngine(children, P, { 'concurrency: 12': 'concurrency: 1' })
     await sleep(30)
     const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: 'flac24bit', musicInfo: {} } })
     assert.strictEqual(url, OK + '/ff.mp3')
@@ -174,29 +177,31 @@ const run = async () => {
     cases.push('ok  短音频（提示音）被长度过滤')
   }
 
-  // 13. 时长过滤：约 25 秒的试听片段（1MB@320k）被丢弃，换下一个源
+  // 13. 时长过滤：合法完整的 60 秒文件被丢弃，换下一个源
   {
     const children = [stub('aa', music()), stub('bb', music())]
     globalThis.__behavior = {
-      aa: () => Promise.resolve(OK + '/trial.mp3'),
+      aa: () => Promise.resolve(OK + '/clip60.mp3'),
       bb: () => Promise.resolve(OK + '/big.mp3'),
     }
-    const state = loadEngine(children, P)
+    const state = loadEngine(children, P, SEQ)
     await sleep(200)
     const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
     assert.strictEqual(url, OK + '/big.mp3')
-    cases.push('ok  短于 1.5 分钟的试听片段被丢弃并换源')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'reject' && /shorter-than-minSeconds/.test(d.reason), '应记录拒收理由，实际: ' + JSON.stringify(d))
+    cases.push('ok  60 秒试听片段被丢弃并换源（' + d.reason + '）')
   }
 
   // 14. 只有试听片段、没有可用长音频时应该报错（不能把试听当成功）
   {
     const children = [stub('aa', music())]
-    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/trial.mp3') }
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/clip60.mp3') }
     const state = loadEngine(children, P)
     await sleep(200)
     await assert.rejects(
       () => state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
-      /too short/,
+      /shorter-than-minSeconds/,
     )
     cases.push('ok  只有试听片段时报错')
   }
@@ -224,6 +229,129 @@ const run = async () => {
     const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
     assert.strictEqual(url, OK + '/redirect-ok')
     cases.push('ok  正常 302 跟随后放行')
+  }
+
+  // 16. 完整的 60 秒文件在 128k 请求下必须被判试听。
+  //     这一条专门盯住旧判据的漏洞：128k 请求的字节阈值是 90×128000/8 = 1.44MB，
+  //     而 60 秒 320k 文件约 2.4MB —— 比阈值大，旧逻辑会直接采纳。
+  {
+    const clipBytes = makeMp3(60, { kbps: 320 }).length
+    const oldThreshold = Math.floor(90 * 128000 / 8)
+    assert.ok(clipBytes > oldThreshold, '这条测试要保证旧判据会放过它: ' + clipBytes + ' > ' + oldThreshold)
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/clip60.mp3'),
+      bb: () => Promise.resolve(OK + '/full.mp3'),
+    }
+    const state = loadEngine(children, P)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '128k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/full.mp3', '60 秒片段不能因为字节数超过旧阈值就被采纳')
+    cases.push('ok  60 秒文件在 128k 请求下仍被判试听（' + clipBytes + 'B > 旧阈值 ' + oldThreshold + 'B）')
+  }
+
+  // 17. 拿不到 Content-Length（chunked）：按音频头推出的真实时长判定，而不是「算不出就放过」
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/clip60low.mp3'), // 60 秒 32k，240KB，chunked 无长度
+      bb: () => Promise.resolve(OK + '/fulltlen.mp3'), // 270 秒，chunked 无长度，带 ID3 TLEN
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/fulltlen.mp3')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && /shorter-than-minSeconds\(60s/.test(d.reason), '无长度时也要量出 60 秒，实际: ' + JSON.stringify(d))
+    const ok = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'bb')
+    assert.ok(ok && ok.verdict === 'accept' && ok.seconds >= 260, '无长度但能推时长时应放行，实际: ' + JSON.stringify(ok))
+    cases.push('ok  无 Content-Length 时按推断时长判定（reject 60s / accept ' + ok.seconds + 's）')
+  }
+
+  // 18. 403 和 chunked 无长度都是 reject，不许「拿不到就放过」
+  {
+    const children = [stub('aa', music()), stub('bb', music()), stub('cc', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/forbidden.mp3'),
+      bb: () => Promise.resolve(OK + '/nocl.mp3'),
+      cc: () => Promise.resolve(OK + '/full.mp3'),
+    }
+    const state = loadEngine(children, P, { 'concurrency: 12': 'concurrency: 1' })
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/full.mp3')
+    const ds = globalThis.__lx_agg__.last.decisions || []
+    assert.ok(ds.find((x) => x.source === 'aa' && /http 403/.test(x.reason)), '403 应判死: ' + JSON.stringify(ds))
+    assert.ok(ds.find((x) => x.source === 'bb' && /duration-unverifiable/.test(x.reason)), 'chunked 无长度应 reject: ' + JSON.stringify(ds))
+    cases.push('ok  HEAD/GET 403 与 chunked 无长度都判 reject')
+  }
+
+  // 19. API 层：musicInfo 带 freeTrialInfo 时，60 秒片段直接判试听
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/clip60.mp3'),
+      bb: () => Promise.resolve(OK + '/full.mp3'),
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const info = { type: '320k', musicInfo: { freeTrialInfo: { start: 0, end: 60 }, interval: '04:29' } }
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info })
+    assert.strictEqual(url, OK + '/full.mp3')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && /api-freeTrialInfo/.test(d.reason), '应命中 API 层判据，实际: ' + JSON.stringify(d))
+    cases.push('ok  freeTrialInfo 命中 API 层判据（' + d.reason + '）')
+  }
+
+  // 20. API 层：interval 与实测时长明显不符时判试听；但 VIP 标记本身不能一棍子打死正片
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/clip60.mp3'),
+      bb: () => Promise.resolve(OK + '/full.mp3'),
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const url = await state.handler({
+      action: 'musicUrl',
+      source: 'kw',
+      info: { type: '320k', musicInfo: { interval: '04:29', pay_type: 1, fee: 1, payed: 0 } },
+    })
+    assert.strictEqual(url, OK + '/full.mp3')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && /shorter-than-api-interval/.test(d.reason), '应命中官方时长比对，实际: ' + JSON.stringify(d))
+    cases.push('ok  interval 比对命中（' + d.reason + '）')
+  }
+
+  // 21. VIP 标记 + 完整正片必须放行（别把「有 VIP 标记」当成拒收整首的理由）
+  {
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + '/full.mp3') }
+    await sleep(30)
+    const url = await state.handler({
+      action: 'musicUrl',
+      source: 'kw',
+      info: { type: '320k', musicInfo: { interval: '04:29', fee: 1, payed: 0, freeTrialInfo: { start: 0, end: 60 } } },
+    })
+    assert.strictEqual(url, OK + '/full.mp3', 'VIP 歌拿到完整正片时应放行')
+    cases.push('ok  VIP 标记的完整正片不被误杀')
+  }
+
+  // 22. ogg 容器（tx 部分后端就是 audio/x-ogg）：同样按实测时长判定
+  {
+    const children = [stub('aa', music()), stub('bb', music())]
+    globalThis.__behavior = {
+      aa: () => Promise.resolve(OK + '/ogg60.mp3'),
+      bb: () => Promise.resolve(OK + '/oggfull.mp3'),
+    }
+    const state = loadEngine(children, P, SEQ)
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + '/oggfull.mp3')
+    const ds = globalThis.__lx_agg__.last.decisions || []
+    assert.ok(ds.find((x) => x.source === 'aa' && /shorter-than-minSeconds\(60s/.test(x.reason)), 'ogg 60 秒应被拒: ' + JSON.stringify(ds))
+    assert.ok(ds.find((x) => x.source === 'bb' && x.verdict === 'accept' && /ogg-granule/.test(x.reason)), 'ogg 正片应放行: ' + JSON.stringify(ds))
+    cases.push('ok  ogg 容器按实测时长判定')
   }
 
   await srv.close()
