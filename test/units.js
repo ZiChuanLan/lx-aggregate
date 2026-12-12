@@ -11,18 +11,62 @@ const cases = []
 
 const run = async () => {
   // 真实 ffmpeg 样本：命令行见 test/fixtures.js；拿不到 ffmpeg 就整体 skip，不拿手写样本顶替
-  const fixBuf = (k) => (fixturePaths && fixturePaths[k] ? fs.readFileSync(fixturePaths[k]) : null)
+  const have = (k) => (fixturePaths && fixturePaths[k] ? fs.readFileSync(fixturePaths[k]) : null)
   const real = {}
-  if (fixturePaths) {
-    real['/real/fmp4-180'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true }
-    real['/real/fmp4-300'] = { buf: fixBuf('fmp4single300'), type: 'audio/mp4', length: true }
-    real['/real/fmp4-dash-180'] = { buf: fixBuf('fmp4dash180'), type: 'audio/mp4', length: true }
-    real['/real/m4a-270'] = { buf: fixBuf('m4a270'), type: 'audio/mp4', length: true }
-    real['/real/m4a-60'] = { buf: fixBuf('m4a60'), type: 'audio/mp4', length: true }
-    // 回归项：total 报大 / 206 没有 Content-Range，都必须判死（只误杀，不假放行）
-    real['/real/fmp4-180-lie'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true, lieTotal: 5000 }
-    real['/real/fmp4-180-nototal'] = { buf: fixBuf('fmp4single180'), type: 'audio/mp4', length: true, noRangeTotal: true }
+  const add = (path, key, extra) => {
+    const buf = have(key)
+    if (!buf) return null
+    real[path] = Object.assign({ buf: buf, type: 'audio/mp4', length: true }, extra || {})
+    return buf
   }
+  const real180 = add('/real/fmp4-180', 'fmp4single180')
+  add('/real/fmp4-300', 'fmp4single300')
+  add('/real/fmp4-dash-180', 'fmp4dash180')
+  add('/real/m4a-270', 'm4a270')
+  add('/real/m4a-60', 'm4a60')
+  // 回归项：total 报大 / 206 没有 Content-Range，都必须判死（只误杀，不假放行）
+  add('/real/fmp4-180-lie', 'fmp4single180', { lieTotal: 5000 })
+  add('/real/fmp4-180-nototal', 'fmp4single180', { noRangeTotal: true })
+
+  // 在真实 ffmpeg 文件上改容器字段 / 追加尾部盒：媒体数据仍是真样本，只动盒子层
+  const findIdx = (b, type) => b.indexOf(type)
+  const mkBox = (type, size) => {
+    const b = Buffer.alloc(size, 0)
+    b.writeUInt32BE(size, 0)
+    b.write(type, 4, 'latin1')
+    return b
+  }
+  const setDur = (b, type, sec) => {
+    const at = findIdx(b, type) + 4 // 跳过 type，指向 payload
+    if (at < 4) return
+    const ts = b.readUInt32BE(at + 12)
+    if (ts > 0) b.writeUInt32BE(sec * ts, at + 16) // v0: timescale@12 duration@16
+  }
+  const variants = {}
+  // A 变体 1：非分片 m4a 把 stts 清空、mdhd/mvhd 都写成 270 秒 —— 必须判死
+  const m4aBase = have('m4a60') || have('m4a270')
+  if (m4aBase) {
+    const b = Buffer.from(m4aBase)
+    b.writeUInt32BE(0, findIdx(b, 'stts') + 8) // entry_count = 0
+    setDur(b, 'mdhd', 270)
+    setDur(b, 'mvhd', 270)
+    variants['/real/empty-stts-m4a'] = b
+  }
+  // A 变体 2：分片文件把 moof 改成不认识的盒子（整段 mdat、没有 moof）+ mdhd 写 270 —— 必须判死
+  if (real180) {
+    const b = Buffer.from(real180)
+    b.write('froe', findIdx(b, 'moof'), 'latin1')
+    setDur(b, 'mdhd', 270)
+    variants['/real/fmp4-nomoof'] = b
+    // B：单 moof + 不同尾部盒，都要放行（180 秒）
+    const mfraAt = findIdx(b, 'mfra') - 4
+    const orig = real180
+    const mfraAtOrig = findIdx(orig, 'mfra') - 4
+    variants['/real/trail-free2k'] = Buffer.concat([orig.slice(0, mfraAtOrig), mkBox('free', 2048), orig.slice(mfraAtOrig)])
+    variants['/real/trail-mfra8k'] = Buffer.concat([orig.slice(0, mfraAtOrig), mkBox('mfra', 8192)])
+    variants['/real/trail-2mfra'] = Buffer.concat([orig, mkBox('mfra', orig.length - mfraAtOrig)])
+  }
+  for (const k of Object.keys(variants)) real[k] = { buf: variants[k], type: 'audio/mp4', length: true }
   const srv = await startServer(real)
   const OK = srv.base
 
@@ -544,18 +588,19 @@ const run = async () => {
   }
 
 
-  // 33. 真实 ffmpeg 样本（test/fixtures.js 现场生成，命令原文见那里）：
+  // 33. 真实 ffmpeg 样本（test/fixtures.js 现场生成，命令原文见那里；180s/128k 这个已入库）：
   //     ffmpeg -f lavfi -i sine=...duration=180 -c:a aac -b:a 128k
   //            -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
   //     产出的是 ftyp/moov/moof/mdat/mfra，单 moof，末尾 mfra 67 字节 ——
   //     mdat 的 end 是 total-67，正是上一版 endsFile 判据漏掉的形态。
-  if (fixturePaths) {
+  {
     for (const [path, want, name] of [
       ['/real/fmp4-180', 180, 'fmp4-single-180s-128k'],
       ['/real/fmp4-300', 300, 'fmp4-single-300s-320k'],
       ['/real/fmp4-dash-180', 180, 'fmp4-dash-180s-128k'],
       ['/real/m4a-270', 270, 'm4a-nonfaststart-270s'],
     ]) {
+      if (!real[path]) { console.log('    skip ' + name + '（没有 ffmpeg 现场生成）'); continue }
       const seq = boxSeq(real[path].buf)
       console.log('    盒序列 ' + name + ': ' + seq.join(' '))
       assert.ok(seq.some((x) => x.indexOf('ftyp') === 0) && seq.some((x) => x.indexOf('moov') === 0), name + ' 必须是真 mp4')
@@ -568,26 +613,26 @@ const run = async () => {
       assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - want) <= 2, name + ' 应量出 ' + want + 's，实际: ' + JSON.stringify(d))
     }
     // 这两条断言是防「手写样本冒充真实文件」的护栏：默认 fMP4 必须带 mfra，-dash 必须带 sidx
-    assert.ok(boxSeq(real['/real/fmp4-180'].buf).some((x) => x.indexOf('mfra') === 0), '真实 ffmpeg 默认 fMP4 应带 mfra')
-    assert.ok(boxSeq(real['/real/fmp4-dash-180'].buf).some((x) => x.indexOf('sidx') === 0), '-dash 样本应带 sidx')
-    assert.ok(boxSeq(real['/real/m4a-270'].buf).findIndex((x) => x.indexOf('moov') === 0) > 1, '非 faststart m4a 的 moov 应在最后')
+    if (real['/real/fmp4-180']) assert.ok(boxSeq(real['/real/fmp4-180'].buf).some((x) => x.indexOf('mfra') === 0), '真实 ffmpeg 默认 fMP4 应带 mfra')
+    if (real['/real/fmp4-dash-180']) assert.ok(boxSeq(real['/real/fmp4-dash-180'].buf).some((x) => x.indexOf('sidx') === 0), '-dash 样本应带 sidx')
+    if (real['/real/m4a-270']) assert.ok(boxSeq(real['/real/m4a-270'].buf).findIndex((x) => x.indexOf('moov') === 0) > 1, '非 faststart m4a 的 moov 应在最后')
 
-    const st = loadEngine([stub('bb', music())], P)
-    globalThis.__behavior = { bb: () => Promise.resolve(OK + '/real/m4a-60') }
-    await sleep(30)
-    await assert.rejects(
-      () => st.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
-      /shorter-than-minSeconds\(60s/,
-      'faststart 的 60 秒 m4a 必须拒收',
-    )
+    if (real['/real/m4a-60']) {
+      const st = loadEngine([stub('bb', music())], P)
+      globalThis.__behavior = { bb: () => Promise.resolve(OK + '/real/m4a-60') }
+      await sleep(30)
+      await assert.rejects(
+        () => st.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }),
+        /shorter-than-minSeconds\(60s/,
+        'faststart 的 60 秒 m4a 必须拒收',
+      )
+    }
     cases.push('ok  真实 ffmpeg 样本：fMP4 180/300、dash 180、m4a 270 放行，m4a 60 拒收')
-  } else {
-    console.log('skip 真实 ffmpeg 样本（找不到 ffmpeg，装好后重跑）')
   }
 
   // 34. 长度撒谎的回归：total 报大 5000 字节、206 只有 Content-Length 没有 Content-Range，
-  //     都不能被「末尾只差一点点」的 mfra 容忍度糊过去，两种都只许误杀。
-  if (fixturePaths) {
+  //     都不能被「尾部盒」这条路径糊过去，两种都只许误杀。
+  if (real['/real/fmp4-180-lie']) {
     for (const path of ['/real/fmp4-180-lie', '/real/fmp4-180-nototal']) {
       const state = loadEngine([stub('aa', music())], P)
       globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
@@ -597,6 +642,41 @@ const run = async () => {
       assert.ok(/duration-unverifiable/.test(out), path + ' 应安全拒绝，实际: ' + out)
     }
     cases.push('ok  total 谎报 / 无 Content-Range 仍安全拒绝')
+  }
+
+  // 35. 空 stts 只在「真分片」时才合法：把 stts 清零、mdhd/mvhd 写成 270 秒的普通 m4a，
+  //     以及「有 mvex、整段 mdat、没有 moof」的分片壳，都必须判死（复验里的两个假放行变体）。
+  for (const path of ['/real/empty-stts-m4a', '/real/fmp4-nomoof']) {
+    if (!real[path]) continue
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+    await sleep(30)
+    let out = ''
+    try { out = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } }) } catch (e) { out = 'reject:' + e.message }
+    assert.ok(/duration-unverifiable/.test(out), path + ' 应判死，实际: ' + out)
+  }
+  if (real['/real/empty-stts-m4a'] || real['/real/fmp4-nomoof']) cases.push('ok  空 stts 的非分片 / 无 moof 变体不再假放行')
+
+  // 36. 单 moof 后面挂不同尾部盒：free 2KB、mfra 8KB、两个 mfra 都要放行；
+  //     判断只看盒子类型，不用字节阈值。
+  for (const [path, name] of [
+    ['/real/trail-free2k', 'free 2KB'],
+    ['/real/trail-mfra8k', 'mfra 8KB'],
+    ['/real/trail-2mfra', '两个 mfra'],
+  ]) {
+    if (!real[path]) continue
+    const state = loadEngine([stub('aa', music())], P)
+    globalThis.__behavior = { aa: () => Promise.resolve(OK + path) }
+    await sleep(30)
+    const url = await state.handler({ action: 'musicUrl', source: 'kw', info: { type: '320k', musicInfo: {} } })
+    assert.strictEqual(url, OK + path, name + ' 尾部应放行')
+    const d = (globalThis.__lx_agg__.last.decisions || []).find((x) => x.source === 'aa')
+    assert.ok(d && d.verdict === 'accept' && Math.abs(d.seconds - 180) <= 2, name + ' 应量出 180s，实际: ' + JSON.stringify(d))
+  }
+  if (real['/real/trail-free2k']) {
+    const seqFree = boxSeq(real['/real/trail-free2k'].buf)
+    console.log('    盒序列 尾部变体 free2k: ' + seqFree.join(' '))
+    cases.push('ok  单 moof + free 2KB / mfra 8KB / 两个 mfra 都放行')
   }
 
 

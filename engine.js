@@ -430,7 +430,7 @@
 
   // 音轨：mdhd 给媒体时间基，stts 给「样本数 × 每样本时长」（真正决定播放长度），stsz 给音频字节数
   var readTrak = function (b, from, to) {
-    var info = { handler: '', mediaTs: 0, mediaSec: 0, sttsSec: 0, samples: 0, audioBytes: 0, sttsCut: false }
+    var info = { handler: '', mediaTs: 0, mediaSec: 0, sttsSec: 0, samples: 0, audioBytes: 0, sttsCut: false, sttsEmpty: false }
     walkBox(b, from, to, function (type, cfrom, cto) {
       if (type !== 'mdia') return
       walkBox(b, cfrom, cto, function (t2, f2, to2) {
@@ -450,8 +450,8 @@
               // 全量累计：条目数是容器自己给的，不能截断成前 4096 条 ——
               // 5000 条的 270 秒样本只算前 4096 条会变成 221 秒，前段被抓成试听。
               var n = u32be(b, f4 + 4)
-              // entry_count 为 0 是空表（empty_moov 的分片文件就是这样），不是截断
-              if (n === 0) return
+              // entry_count 为 0 是空表：分片文件合法，普通 m4a 就是坏文件 —— 先记下来，由 readMp4 决定
+              if (n === 0) { info.sttsEmpty = true; return }
               if (f4 + 8 + n * 8 > Math.min(to4, b.length)) { info.sttsCut = true; return }
               var sum = 0
               var cnt = 0
@@ -481,7 +481,7 @@
 
   // moov：mvhd 头部时长 + 各音轨采样表 + 分片模板（mvex/trex/mehd）
   var readMoov = function (b, from, to) {
-    var out = { movieSec: 0, movieTs: 0, tracks: [], fragmented: false, mehdSec: 0, mehdTs: 0, trexDur: 0, sttsCut: false }
+    var out = { movieSec: 0, movieTs: 0, tracks: [], fragmented: false, mehdSec: 0, mehdTs: 0, trexDur: 0, sttsCut: false, emptyStts: false }
     walkBox(b, from, to, function (type, cfrom, cto) {
       if (type === 'mvhd') {
         // 版本决定偏移：v1 的 creation/modification 各 8 字节
@@ -492,6 +492,7 @@
       if (type === 'trak') {
         var track = readTrak(b, cfrom, cto)
         if (track.sttsCut) out.sttsCut = true
+        if (track.sttsEmpty) out.emptyStts = true
         out.tracks.push(track)
         return
       }
@@ -618,8 +619,8 @@
     return kbps >= 8 && kbps <= 12000
   }
 
-  // 末尾允许出现的索引/填充盒上限：mfra(67B)、mfro(16B)，再留点余量
-  var TRAILING_BOX_MAX = 1024
+  // 内容盒之后允许出现的只读尾盒：索引（mfra/mfro）与填充（free/skip/wide）
+  var TRAILING_OK = { mfra: 1, mfro: 1, free: 1, skip: 1, wide: 1 }
 
   // m4a/mp4：faststart 把 moov 放在前面，256KB 窗口就够；非 faststart 的 moov 在文件末尾，
   // 窗口里只有 ftyp+mdat，这时返回 needTail 并带上 moov 的偏移，由 probeUrl 再 Range 取尾部。
@@ -639,6 +640,7 @@
     var lastFragDur = 0
     var nextAt = 0
     var endsFile = false
+    var trailAt = 0
     var p = 0
     while (p + 8 <= b.length) {
       var x = BOX_AT(b, p)
@@ -658,10 +660,11 @@
       }
       if (x.trunc) {
         nextAt = x.end
-        // 文件末尾常挂着索引盒：ffmpeg 默认 fMP4 结尾的 mfra 是 67 字节，mfro 16 字节。
-        // 所以不能要求「盒子的 end 正好等于 total」，只要求剩下的这点尾巴装不下一个真正的分片：
-        // 判早只会让时长偏短（误杀），不会把中间的分片当整首（假放行）。
-        if (total > 0 && x.end <= total && total - x.end <= TRAILING_BOX_MAX) endsFile = true
+        if (total > 0 && x.end === total) endsFile = true
+        // 内容盒后面可能还挂着只读尾盒（mfra 67B、mfro 16B，或者几 KB 的 free）。
+        // 到底是不是文件末尾，要按盒子类型走一遍才算，不能拿字节数拍脑袋。
+        // 尾巴装得下就取回来走一遍（readTrail），装不下说明后面还有分片，走原来的末片逻辑。
+        else if (total > 0 && x.end < total && (x.type === 'mdat' || x.type === 'moof') && total - x.end <= TAIL_BYTES) trailAt = x.end
         break
       }
       p = x.end
@@ -682,8 +685,10 @@
     }
     // 2) 普通 m4a：采样表时长 + 字节交叉校验
     // 采样表没读全（声明的条目还没落进盒子）时不能拿半截和当总时长
-    if (total > 0 && p <= total && total - p <= TRAILING_BOX_MAX) endsFile = true
     if (moov.sttsCut) return null
+    // 空 stts 只有「真分片文件」才合法：必须有 mvex，而且文件里真的找到了 moof。
+    // 否则普通 m4a 把 stts 清零、mdhd 写成 270 就能骗过时长判定（复验里的假放行变体）。
+    if (moov.emptyStts && !(moov.fragmented && fragCount > 0)) return null
     var d = moovDuration(moov)
     var trackBytes = 0
     for (var i = 0; i < moov.tracks.length; i++) trackBytes += moov.tracks[i].audioBytes || 0
@@ -698,13 +703,16 @@
       if (moov.tracks[j].mediaTs > 0 && (!moov.tracks[j].handler || moov.tracks[j].handler === 'soun')) { ts = moov.tracks[j].mediaTs; break }
     }
     if (!whole) {
-      // 文件末尾就是我们刚走到的那段 mdat（x.end === total）时，说明后面不可能还有分片，
-      // 窗口里看到的最后一个 moof 就是末片：时长 = tfdt + 这一片。
-      // ffmpeg 默认的 frag_keyframe+empty_moov 常常整首只有 1 个 moof，就靠这条兜住。
       if (!(ts > 0) || !fragCount) return null
+      // 文件正好到这段内容盒结束：窗口里最后一个 moof 就是末片
       if (endsFile && lastTfdt >= 0) {
         var tailSec = (lastTfdt + lastFragDur) / ts
         if (tailSec > 0 && bytesPlausible(fileBytes, tailSec)) return { seconds: Math.round(tailSec), how: 'mp4-tfdt(' + Math.round(tailSec) + 's)' }
+        return null
+      }
+      // 尾巴不大：取回来按盒子类型走一遍，确认后面只剩索引/填充盒
+      if (trailAt > 0) {
+        return { needTail: 'trail', from: trailAt, mediaTs: ts, trexDur: moov.trexDur, fragCount: fragCount, lastTfdt: lastTfdt, lastFragDur: lastFragDur }
       }
       if (!(total > b.length)) return null
       return { needTail: 'frag', mediaTs: ts, trexDur: moov.trexDur }
@@ -712,6 +720,34 @@
     var sec = lastTfdt >= 0 ? (lastTfdt + lastFragDur) / ts : fragDur / ts
     if (sec > 0 && bytesPlausible(fileBytes, sec)) return { seconds: Math.round(sec), how: 'mp4-tfdt(' + Math.round(sec) + 's)' }
     return null
+  }
+
+  // 从内容盒结束处开始，按盒子类型走到文件末尾：
+  //   全是 mfra/mfro/free/skip/wide 且正好走到 total → 说明内容就在前面结束，末片时长可用；
+  //   尾巴里还有 moof（多分片文件的正常形态）→ 用尾巴里最后一个 moof 的 tfdt + 时长；
+  //   碰到认不出的盒子、或者没走到 total → 不下结论（宁可误杀）。
+  var readTrail = function (b, total, from, info) {
+    var ts = info.mediaTs
+    if (!(ts > 0)) return 0
+    var p = 0
+    var lastMoof = null
+    var clean = true
+    while (p + 8 <= b.length) {
+      var x = BOX_AT(b, p)
+      if (!x || x.trunc) { clean = false; break }
+      if (x.type === 'moof') {
+        var m = readMoof(b, p + x.head, Math.min(x.end, b.length), info.trexDur)
+        if (m.dur > 0 && m.tfdt >= 0 && (!lastMoof || m.tfdt >= lastMoof.tfdt)) lastMoof = m
+      } else if (!TRAILING_OK[x.type]) {
+        clean = false
+        break
+      }
+      p = x.end
+    }
+    var sec = 0
+    if (lastMoof) sec = (lastMoof.tfdt + lastMoof.dur) / ts
+    else if (clean && from + p === total && info.fragCount > 0 && info.lastTfdt >= 0) sec = (info.lastTfdt + info.lastFragDur) / ts
+    return sec > 0 ? Math.round(sec) : 0
   }
 
   // 尾部片段里的最后一个 moof：tfdt + 这一片的时长 = 总时长（分片是连续的）
@@ -836,7 +872,8 @@
           //   frag —— fMP4，moov 里没有采样表，要读最后一片的 tfdt 才知道总时长。
           if (audio && audio.needTail) {
             if (whole || !(total > body.length)) return finish({ ok: false, reason: 'duration-unverifiable(' + audio.needTail + '-beyond-window)' })
-            var tailAt = audio.needTail === 'moov' && audio.moovAt > body.length && audio.moovAt < total
+            var tailAt = audio.needTail === 'trail' ? audio.from
+              : audio.needTail === 'moov' && audio.moovAt > body.length && audio.moovAt < total
               ? audio.moovAt
               : Math.max(0, total - TAIL_BYTES)
             probeTail(url, tailAt).then(function (tail) {
@@ -844,6 +881,9 @@
               if (audio.needTail === 'moov') {
                 got = tail ? readMp4(tail, total, false) : null
                 if (got && got.needTail) got = null
+              } else if (audio.needTail === 'trail') {
+                var trailSec = tail ? readTrail(tail, total, audio.from, audio) : 0
+                if (trailSec > 0 && bytesPlausible(total, trailSec)) got = { seconds: trailSec, how: 'mp4-tail(' + trailSec + 's)' }
               } else {
                 var sec = tail ? fragTailSeconds(tail, audio.mediaTs, audio.trexDur) : 0
                 if (sec > 0) got = { seconds: sec, how: 'mp4-tfdt(' + sec + 's)' }

@@ -11,6 +11,9 @@ const fs = require('fs')
 const path = require('path')
 const { execFileSync } = require('child_process')
 
+// 入库的常驻样本（CI 没有 ffmpeg 时至少这条真实 mfra 判据还在跑）
+const COMMITTED = path.join(__dirname, 'fixtures')
+// 其余样本现场生成（体积大，不入库）
 const DIR = path.join(__dirname, '.fixtures')
 const CANDIDATES = [process.env.FFMPEG, 'ffmpeg', 'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe'].filter(Boolean)
 
@@ -20,6 +23,7 @@ const sine = (sec) => 'sine=frequency=440:sample_rate=44100:duration=' + sec
 const JOBS = [
   {
     key: 'fmp4single180',
+    commit: true,
     file: 'fmp4-single-180s-128k.mp4',
     args: ['-f', 'lavfi', '-i', sine(180), '-c:a', 'aac', '-b:a', '128k',
       '-movflags', 'frag_keyframe+empty_moov+default_base_moof'],
@@ -59,12 +63,15 @@ const findFfmpeg = () => {
 }
 
 // 返回 { key: 绝对路径 } 或 null（没有 ffmpeg）
+// 返回 { key: 绝对路径 }，只包含真正拿得到的样本（入库的优先，其余靠 ffmpeg 现场生成）
 const ensure = () => {
   const bin = findFfmpeg()
-  if (!bin) return null
-  fs.mkdirSync(DIR, { recursive: true })
   const out = {}
   for (const job of JOBS) {
+    const committedFile = path.join(COMMITTED, job.file)
+    if (job.commit && fs.existsSync(committedFile)) { out[job.key] = committedFile; continue }
+    if (!bin) continue
+    fs.mkdirSync(DIR, { recursive: true })
     const dest = path.join(DIR, job.file)
     if (!fs.existsSync(dest)) {
       execFileSync(bin, ['-y', '-hide_banner', '-loglevel', 'error'].concat(job.args, [dest]), { stdio: 'inherit' })
